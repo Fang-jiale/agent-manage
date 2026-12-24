@@ -126,13 +126,16 @@ query 凭证（`?token=` / `?key=`）会随完整 URL 落进反向代理 access 
 | 设备凭证 | AgentClient 配对获批后自动保存，可在「设备凭证」中管理 | 绑定 `connector_id`，仅允许该连接器报到并注册已分配的托管实例 |
 | 通用密钥（兼容） | 旧版未绑定实例或连接器的普通密钥 | 沿用原有接入权限，不能注册已绑定智能体凭证的实例，也不能发起原生智能体通信 |
 
-1.1.6 直连示例从 `YWM_GATEWAY` 读取网关地址，从 `YWM_DEVICE_KEY` 读取智能体凭证。以下三行依次为首帧认证请求、网关响应及直连程序自动发出的注册请求。
+直连示例从 `YWM_GATEWAY` 读取网关地址，从 `YWM_DEVICE_KEY` 读取智能体凭证。以下四行依次为首帧认证请求、网关响应、直连程序发出的注册请求及网关的注册响应。
 
 ```jsonl
 {"jsonrpc":"2.0","id":"auth-1","method":"auth","params":{"key":"amk_REPLACE_ME"}}
 {"jsonrpc":"2.0","id":"auth-1","result":{"status":"ok","agent_id":"office-echo-01","brand_id":"office","brand_name":"办公助手","name":"文本回显","capabilities":[],"approval_status":"approved"}}
-{"jsonrpc":"2.0","id":"reg-1","method":"system.register","params":{"name":"文本回显","capabilities":[]}}
+{"jsonrpc":"2.0","id":"reg-1","method":"system.register","params":{"protocol_features":["unified_chat_v1"]}}
+{"jsonrpc":"2.0","id":"reg-1","result":{"status":"ok","server_time":"2026-01-05T08:00:00.000Z","protocol_features":["unified_chat_v1"]}}
 ```
+
+**1.1.8 原生直连可协商统一接单。** 每次 `system.register` 请求在 `params.protocol_features` 中声明 `unified_chat_v1`，仅当本次成功响应在 `result.protocol_features` 中确认才启用。工作台单聊和 `agent.task.create` 均以带非空请求 ID 的 `agent.chat` 下发，`metadata.sender.kind` 为 `human` 或 `agent`，`sender.id` 为真实账号 ID 或实例 ID。接收方先按原请求 ID 应答 `{task_id,status:"accepted"}` 或返回错误，接单后才上报 `$/progress`。未确认时按 [兼容模式](workbench-chat.md) 处理。用户端请求 ID 不得使用网关保留的 `ywm-chat-` 前缀。
 
 **仅智能体凭证增加实例信息。** `result.agent_id` 标识当前实例。`brand_id` 和 `brand_name` 在无品牌时均为 `null`。`name` 是实例名称，`capabilities` 是能力数组，`approval_status` 的值为 `approved` 或 `pending`。收到 `status:"ok"` 后仍须注册，获批后才能收发任务。
 

@@ -26,10 +26,10 @@
 
 ### 2.1 三种封装
 
-**直连 Agent 收到的完整请求**
+**已协商统一接单的直连 Agent 收到的完整请求**
 
 ```json
-{"jsonrpc":"2.0","id":"rpc-41","method":"agent.chat","params":{"agent_id":"duty-01","task_id":"t1","session_id":"s1","type":"chat","content":"查日班","metadata":{"sender":{"id":"u7","employee_id":"U-007","display_name":"示例用户"}}}}
+{"jsonrpc":"2.0","id":"rpc-41","method":"agent.chat","params":{"agent_id":"duty-01","task_id":"t1","session_id":"s1","type":"chat","content":"查日班","metadata":{"sender":{"kind":"human","id":"u7","employee_id":"U-007","display_name":"示例用户"}}}}
 ```
 
 **本地 stdio 的一行或本地 WS 的一帧**
@@ -61,7 +61,7 @@
 
 | 元数据字段 | 数据结构 | 约束 |
 | --- | --- | --- |
-| `sender` | `{id,employee_id,display_name}` | 数字员工单聊时由网关写入。用登录账号 ID 隔离状态，工号和显示名用于展示。个人任务不要依赖此字段 |
+| `sender` | `{id,employee_id?,display_name,kind?,agent_id?}` | 工作台单聊时由网关写入。协商 `unified_chat_v1` 后真人为 `kind:"human"`，智能体为 `kind:"agent"` 且 `id` 等于 `agent_id`。未协商时个人实例可能没有此字段，智能体派单取 `sender.agent_id`，见 [兼容说明](workbench-chat.md) |
 | `client_message_id` | string | 工作台原始消息 ID，重试可能复用。它不能代替任务 ID，也不保证工具只执行一次 |
 | `history` | `[{role,content}]` | 工作台在发送前从最近 10 条消息提取非空文本。可能缺失或被截断，不能当成授权凭证或完整档案 |
 | `attachments` | `[{name,mime,size,url}]` 或含 `data` 的对象 | 见第 7 节。文件名、类型、内容均按外部输入处理 |
@@ -69,7 +69,7 @@
 | `command` | `{name,args}` | 个人智能体已声明的斜杠命令。数字员工单聊拒绝带命令、工作目录或外部上下文的请求 |
 | `group` | object | 仅群会话。成员标识、被提及人和授权范围参见 [网关协议](protocol.md) 第 10.5 节 |
 
-数字员工对话只保留 `client_message_id`、`history`、`attachments` 并由网关重建 `sender`。业务端用 **实例 ID + sender.id + session_id** 选择上下文，再用任务 ID 找进行中的请求。服务端若让两位同事共用同一个模型线程，即使网关已经分开保存历史，回答也可能混用上下文。
+已发布数字员工的工作台单聊只保留 `client_message_id`、`history`、`attachments` 并由网关重建 `sender`。业务端用 **实例 ID + 发送方类型与 ID + session_id** 选择上下文，再用任务 ID 找进行中的请求。服务端若让两位同事共用同一个模型线程，即使网关已经分开保存历史，回答也可能混用上下文。
 
 ## 3. 输出分块
 

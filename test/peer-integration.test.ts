@@ -92,7 +92,7 @@ async function fixture(t: TestContext, distributed: boolean) {
     const event = (method:string,taskID?:string) => find(m=>m.method===method &&
       (!taskID || (m.params as {task_id?:string}).task_id===taskID));
     const authResult = await ok<proto.AuthResult>("auth",auth);
-    return {ws,frames,send,event,request,ok,authResult};
+    return {ws,frames,send,event,request,ok,find,authResult};
   }
   const jwt = (id:string) => signJwt({sub:id,name:id},secret,60000);
   const consoleFor=(id:string)=>dial(base,{token:jwt(id)},"/ws/admin?scope=own");
@@ -115,6 +115,259 @@ type Page={entries:{agent_id:string;online:boolean;employee_id?:string}[]};
 type Receipt={task_id:string;session_id:string;duplicate:boolean;status:string};
 type Device=Awaited<ReturnType<Awaited<ReturnType<typeof fixture>>["agent"]>>;
 const unique=()=>randomUUID().slice(0,12);
+
+type ChatDelivery = {
+  task_id: string; session_id: string; agent_id: string; type: string; content: string;
+  metadata?: {
+    sender?: {kind?: string; id?: string; agent_id?: string; employee_id?: string};
+    client_message_id?: string; client_task_id?: string;
+  };
+};
+
+async function onlinePeer(caller: Device, agent_id: string) {
+  for (let i = 0; i < 80; i++) {
+    const page = await caller.ok<Page>("agent.directory.list", {agent_id});
+    if (page.entries.some(a => a.agent_id === agent_id && a.online)) return;
+    await delay(20);
+  }
+  assert.fail("Peer did not register in the gateway directory");
+}
+
+function complete(receiver: Device, task: ChatDelivery, text: string) {
+  const {agent_id, task_id, session_id} = task;
+  receiver.send(proto.newNotification("$/progress", {token: task_id, value: {
+    agent_id, task_id, session_id, kind: "end", type: "text", content: proto.textContent(text), done: true,
+  }}));
+}
+
+function requestID(frame: proto.Message) {
+  assert.ok(typeof frame.id === "string" && frame.id.trim(), "negotiated agent.chat needs a non-empty request ID");
+  return frame.id;
+}
+
+for (const distributed of [false, true]) {
+  test("unified_chat_v1 serves humans and peers with separate authenticated senders and receipts" +
+    (distributed ? " across two gateways" : ""), {skip: !url || (distributed && !redis)}, async t => {
+      const f = await fixture(t, distributed);
+      const [a, b, c] = [unique(), unique(), unique()];
+      const [ka, kb, kc] = await Promise.all([a, b, c].map(id => f.issue(id, f.host2)));
+      const owner = await f.dial(f.base, {token: f.jwt(f.host2)}, "/ws/admin?scope=own");
+      const sender = await f.agent(a, ka); // The sending Agent has not opted in.
+      const receiver = await f.dial(f.second, {key: kb.key});
+      const other = await f.agent(c, kc, f.second);
+      const features = ["unified_chat_v1"];
+      const registration = await receiver.ok<{protocol_features?: string[]}>("system.register", {protocol_features: features});
+      assert.deepEqual(registration.protocol_features, features);
+      await onlinePeer(sender, b);
+
+      async function workbench(user: Device, userID: string, shouldReject = false) {
+        const {id: session_id} = await user.ok<{id:string}>("session.create", {agent_id: b});
+        const task_id = unique(), rpcID = unique(), client_message_id = unique();
+        user.send(proto.newRequest(rpcID, "task.create", {
+          agent_id: b, task_id, session_id, type: "chat", content: "检查工单",
+          metadata: {client_message_id, sender: {kind: "agent", id: a, agent_id: a}},
+        }));
+        const frame = await receiver.event("agent.chat", task_id);
+        const id = requestID(frame);
+        const chat = proto.decodeParams<ChatDelivery>(frame);
+        assert.equal(chat.agent_id, b);
+        assert.equal(chat.session_id, session_id);
+        assert.equal(chat.metadata?.client_message_id, client_message_id);
+        assert.equal(chat.metadata?.sender?.kind, "human");
+        assert.equal(chat.metadata.sender.id, userID);
+        assert.equal(chat.metadata.sender.agent_id, undefined);
+        if (shouldReject) {
+          receiver.send(proto.newErrorResponse(id, -32602, "workbench request rejected"));
+          const failure = await user.find(m => m.id === rpcID);
+          assert.equal(failure.error?.code, -32602);
+        } else {
+          receiver.send(proto.newResponse(id, {task_id, status: "accepted"}));
+          const ack = await user.find(m => m.id === rpcID);
+          assert.deepEqual(ack.result, {task_id, status:"accepted"});
+          complete(receiver, chat, "workbench-only reply");
+          const done = await user.find(m => m.method === "admin.task.progress" &&
+            (m.params as proto.AdminProgressParams).task_id === task_id && !!(m.params as proto.AdminProgressParams).done);
+          assert.equal(proto.decodeParams<proto.AdminProgressParams>(done).session_id, session_id);
+        }
+        return task_id;
+      }
+
+      const privateID = await workbench(owner, f.host2);
+      assert.equal((await f.account.request("session.create", {agent_id: b})).error?.code, -32004);
+      await f.publish(b);
+      const humanID = await workbench(f.account, f.owner);
+      const rejectedHumanID = await workbench(f.account, f.owner, true);
+
+      async function submitPeer() {
+        const client_task_id = unique();
+        const ticket = await sender.ok<Receipt>("agent.task.create", {target_agent_id:b, client_task_id, content:"检查工单"});
+        assert.equal(ticket.status, "running");
+        const frame = await receiver.event("agent.chat", ticket.task_id);
+        const id = requestID(frame);
+        const chat = proto.decodeParams<ChatDelivery>(frame);
+        assert.equal(chat.metadata?.sender?.kind, "agent");
+        assert.equal(chat.metadata.sender.id, a);
+        assert.equal(chat.metadata.sender.agent_id, a);
+        assert.equal(chat.metadata.client_task_id, client_task_id);
+        assert.equal(chat.agent_id, b);
+        assert.equal(chat.session_id, ticket.session_id);
+        return {id, chat, task_id:ticket.task_id};
+      }
+
+      const ok = await submitPeer();
+      other.send(proto.newErrorResponse(ok.id, -32602, "wrong receiver"));
+      await other.ok("agent.directory.list"); // Same target gateway, different registered socket.
+      receiver.send(proto.newResponse(ok.id, {task_id:ok.task_id, status:"accepted"}));
+      const begin = (await sender.event("agent.task.progress", ok.task_id)).params as Record<string,unknown>;
+      assert.equal(begin.kind, "begin");
+      assert.equal(begin.type, "accepted");
+      assert.equal(begin.status, "running");
+      assert.equal(begin.done, false);
+      complete(receiver, ok.chat, "peer-only reply");
+      const end = (await sender.event("agent.task.result", ok.task_id)).params as {status:string; text:string};
+      assert.deepEqual([end.status, end.text], ["completed", "peer-only reply"]);
+
+      const rejected = await submitPeer();
+      receiver.send(proto.newErrorResponse(rejected.id, -32602, "peer request rejected"));
+      const failed = (await sender.event("agent.task.result", rejected.task_id)).params as {status:string; done:boolean};
+      assert.equal(failed.status, "failed");
+      assert.equal(failed.done, true);
+      complete(receiver, rejected.chat, "stale completion");
+      const stored = await sender.ok<{status:string; text:string}>("agent.task.get", {task_id:rejected.task_id});
+      assert.equal(stored.status, "failed");
+      assert.ok(!stored.text.includes("stale completion"));
+      const malformed = await submitPeer();
+      complete(receiver, malformed.chat, "premature");
+      receiver.send(proto.newResponse(malformed.id, {task_id:ok.task_id, status:"accepted"}));
+      const invalid = await sender.event("agent.task.result", malformed.task_id);
+      assert.equal((invalid.params as {status:string}).status, "failed");
+      assert.equal((invalid.params as {text:string}).text, "");
+      assert.ok(!sender.frames.some(m => m.method === "agent.task.progress" &&
+        (m.params as {task_id:string}).task_id === malformed.task_id));
+      for (const user of [f.account, owner, f.operator]) {
+        assert.ok(!JSON.stringify(user.frames).includes(ok.task_id));
+        assert.ok(!JSON.stringify(user.frames).includes(rejected.task_id));
+      }
+      for (const task of [privateID, humanID, rejectedHumanID]) assert.ok(!JSON.stringify(sender.frames).includes(task));
+      assert.ok(!JSON.stringify(owner.frames).includes(humanID));
+      assert.ok(!JSON.stringify(f.account.frames).includes(privateID));
+      assert.ok(!JSON.stringify(other.frames).includes("peer-only reply"));
+    });
+}
+
+test("unified_chat_v1 isolates simultaneous workbench calls with the same client RPC ID",
+  {skip: !url}, async t => {
+    const f = await fixture(t, false);
+    const b = unique(), c = unique(), rpcID = "request-1";
+    const receiver = await f.dial(f.base, {key: (await f.issue(b, f.host2)).key});
+    await receiver.ok("system.register", {protocol_features: ["unified_chat_v1"]});
+    const other = await f.agent(c, await f.issue(c, f.host2));
+    await f.publish(b);
+
+    const calls = await Promise.all([f.account, f.operator].map(async user => {
+      const {id: session_id} = await user.ok<{id:string}>("session.create", {agent_id:b});
+      const task_id = unique();
+      user.send(proto.newRequest(rpcID, "task.create", {
+        agent_id:b, session_id, task_id, type:"chat", content:"检查进度",
+      }));
+      const delivery = await receiver.event("agent.chat", task_id);
+      return {user, task_id, id:requestID(delivery), chat:proto.decodeParams<ChatDelivery>(delivery)};
+    }));
+    assert.notEqual(calls[0].id, calls[1].id);
+    other.send(proto.newErrorResponse(calls[0].id, -32602, "wrong socket"));
+    await other.ok("agent.directory.list");
+    for (const {id, task_id} of [...calls].reverse()) {
+      receiver.send(proto.newResponse(id, {task_id, status:"accepted"}));
+    }
+    for (const {user, task_id, chat} of calls) {
+      const ack = await user.find(m => m.id === rpcID);
+      assert.deepEqual(ack.result, {task_id, status:"accepted"});
+      complete(receiver, chat, "OK");
+      await user.event("admin.task.progress", task_id);
+      assert.equal(user.frames.filter(m => m.id === rpcID).length, 1);
+    }
+  });
+
+test("unified_chat_v1 cancellation before acceptance survives late replies and completion",
+  {skip: !url}, async t => {
+    const f = await fixture(t, false);
+    const a = unique(), b = unique();
+    const sender = await f.agent(a, await f.issue(a));
+    const receiver = await f.dial(f.base, {key:(await f.issue(b)).key});
+    await receiver.ok("system.register", {protocol_features:["unified_chat_v1"]});
+    const {task_id} = await sender.ok<Receipt>("agent.task.create", {
+      target_agent_id:b, client_task_id:unique(), content:"取消测试",
+    });
+    const frame = await receiver.event("agent.chat", task_id);
+    await sender.ok("agent.task.cancel", {task_id});
+    await receiver.event("agent.cancel", task_id);
+    await sender.event("agent.task.result", task_id);
+    receiver.send(proto.newResponse(requestID(frame), {task_id, status:"accepted"}));
+    receiver.send(proto.newErrorResponse(requestID(frame), -32602, "late rejection"));
+    complete(receiver, proto.decodeParams<ChatDelivery>(frame), "late reply");
+    await receiver.ok("agent.directory.list");
+    const stored = await sender.ok<{status:string; text:string}>("agent.task.get", {task_id});
+    assert.equal(stored.status, "cancelled");
+    assert.equal(stored.text, "");
+    const events = sender.frames.filter(m => (m.params as {task_id?:string})?.task_id === task_id);
+    assert.deepEqual(events.map(m => m.method), ["agent.task.result"]);
+  });
+
+test("unified_chat_v1 settles pending workbench cancellation and peer disconnect without waiting for expiry",
+  {skip: !url}, async t => {
+    const f = await fixture(t, false);
+    const a = unique(), b = unique();
+    const sender = await f.agent(a, await f.issue(a));
+    const receiver = await f.dial(f.base, {key:(await f.issue(b)).key});
+    await receiver.ok("system.register", {protocol_features:["unified_chat_v1"]});
+    const {id:session_id} = await f.account.ok<{id:string}>("session.create",{agent_id:b});
+    const task_id = unique(), rpc = unique();
+    f.account.send(proto.newRequest(rpc,"task.create",{agent_id:b,task_id,session_id,type:"chat",content:"check"}));
+    const chat = await receiver.event("agent.chat",task_id);
+    await f.account.ok("task.cancel", {agent_id:b, task_id, session_id});
+    await receiver.event("agent.cancel", task_id);
+    const rejected = await f.account.find(m => m.id === rpc);
+    assert.equal(rejected.error?.code, proto.ERR_TASK_CANCELLED);
+    receiver.send(proto.newResponse(requestID(chat), {task_id, status:"accepted"}));
+    const pending = await sender.ok<Receipt>("agent.task.create", {
+      target_agent_id:b, client_task_id:unique(), content:"disconnect",
+    });
+    await receiver.event("agent.chat", pending.task_id);
+    receiver.ws.close();
+    const failed = await sender.event("agent.task.result", pending.task_id);
+    assert.equal((failed.params as {status:string}).status, "failed");
+    assert.equal(f.account.frames.filter(m => m.id === rpc).length, 1);
+  });
+
+test("unified_chat_v1 negotiation resets on re-registration and preserves the legacy workbench and peer wire shapes",
+  {skip: !url}, async t => {
+    const f = await fixture(t, false);
+    const a = unique(), b = unique();
+    const sender = await f.agent(a, await f.issue(a));
+    const receiver = await f.dial(f.base, {key:(await f.issue(b)).key});
+    await receiver.ok("system.register", {protocol_features:["unified_chat_v1"]});
+    const registration = await receiver.ok<{protocol_features?:string[]}>("system.register");
+    assert.ok(!registration.protocol_features?.includes("unified_chat_v1"));
+
+    const ticket = await sender.ok<Receipt>("agent.task.create", {target_agent_id:b, client_task_id:unique(), content:"legacy"});
+    const frame = await receiver.event("agent.chat", ticket.task_id);
+    assert.equal(frame.id, undefined);
+    const chat = proto.decodeParams<ChatDelivery>(frame);
+    assert.equal(chat.metadata?.sender?.agent_id, a);
+    complete(receiver, chat, "legacy done");
+    await sender.event("agent.task.result", ticket.task_id);
+
+    const {id:session_id} = await f.account.ok<{id:string}>("session.create",{agent_id:b});
+    const task_id=unique(), id=unique();
+    f.account.send(proto.newRequest(id,"task.create",{agent_id:b,task_id,session_id,type:"chat",content:"legacy chat"}));
+    const human = await receiver.event("agent.chat",task_id);
+    const request = proto.decodeParams<ChatDelivery>(human);
+    assert.equal(request.metadata?.sender, undefined);
+    receiver.send(proto.newResponse(requestID(human),{task_id,status:"accepted"}));
+    assert.ok((await f.account.find(m => m.id===id)).result);
+    complete(receiver,request,"legacy human reply");
+    await f.account.event("admin.task.progress",task_id);
+  });
 
 test("only a dedicated credential discovers its own profile; empty registration and explicit legacy registration agree",
   {skip:!url}, async t=>{
@@ -307,5 +560,65 @@ test("four standalone example processes use scoped keys and can recover an inspe
         child.kill();
         await exited;
       }));
+    }
+  });
+
+test("the same native employee handles workbench chat (owner and published) and peer notifications independently",
+  {skip: !url, timeout: 20000}, async t => {
+    const f = await fixture(t, false);
+    const id = unique(), peerID = unique();
+    const receiver = await f.issue(id, f.host2);
+    const peer = await f.agent(peerID, await f.issue(peerID, f.host2));
+    const owner = await f.dial(f.base, {token: f.jwt(f.host2)}, "/ws/admin?scope=own");
+    const child = spawn(process.execPath, ["examples/native-employee.mjs"], {
+      env: {YWM_GATEWAY: f.base + "/ws/agent", YWM_DEVICE_KEY: receiver.key, YWM_HELPER: "offline-helper"},
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    let output = "";
+    child.stdout.on("data", b => { output += b.toString(); });
+    child.stderr.on("data", b => { output += b.toString(); });
+    try {
+      for (let i = 0; i < 100 && !output.includes("已注册"); i++) await delay(30);
+      assert.match(output, /已注册/);
+      async function chat(user: Device, content: string) {
+        const {id: session_id} = await user.ok<{id: string}>("session.create", {agent_id: id, title: "Web"});
+        const task_id = unique();
+        const accepted = await user.ok("task.create", {
+          agent_id: id, task_id, session_id, type: "chat", content,
+          metadata: {client_message_id: unique(), sender: {kind: "agent", agent_id: peerID}}
+        });
+        assert.deepEqual(accepted, {status: "accepted", task_id});
+        const end = await user.event("admin.task.progress", task_id);
+        assert.equal((end.params as proto.AdminProgressParams).session_id, session_id);
+        for (let i = 0; i < 100; i++) {
+          const history = await user.ok<proto.MessageListResult>("message.list", {session_id});
+          const reply = history.messages.find(m => m.role === "assistant" && m.task_id === task_id);
+          if (reply) {
+            assert.equal((reply.content as {status:string}).status, "completed");
+            assert.ok(JSON.stringify(reply.content).includes("已收到工作台消息"));
+            return task_id;
+          }
+          await delay(25);
+        }
+        assert.fail("No persisted workbench reply");
+      }
+      await chat(owner, "你好");
+      await f.publish(id);
+      const [webTask, ticket] = await Promise.all([
+        chat(f.account, "请确认岗位就绪状态（演示）"),
+        peer.ok<Receipt>("agent.task.create", {target_agent_id: id, client_task_id: unique(), content: "peer check"})
+      ]);
+      const result = (await peer.event("agent.task.result", ticket.task_id)).params as {status:string;text:string};
+      assert.equal(result.status, "completed");
+      assert.equal(result.text, id + " 已就绪");
+      assert.ok(!JSON.stringify(peer.frames).includes(webTask));
+      assert.ok(!JSON.stringify(f.account.frames).includes(ticket.task_id));
+      assert.ok(!output.includes("请确认岗位就绪状态"));
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        const exit = once(child, "exit");
+        child.kill();
+        await exit;
+      }
     }
   });

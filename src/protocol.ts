@@ -318,12 +318,14 @@ export interface RegisterParams {
   brand_id?: string; // 治理模式下必填；name/capabilities 以品牌目录为准被网关覆盖
 }
 
-// A native agent can confirm its bound profile with just system.register {}.
-export type AgentRegisterRequest = Partial<RegisterParams>;
+// Transport features are negotiated per connection, not brand capabilities.
+export const UNIFIED_CHAT_V1 = "unified_chat_v1";
+export type AgentRegisterRequest = Partial<RegisterParams> & { protocol_features?: string[] };
 
 export interface RegisterResult {
   status: string;
   server_time: string;
+  protocol_features?: string[];
 }
 
 export interface PingParams {
@@ -456,6 +458,10 @@ export interface TaskCompleteResult {
   status: string;
   summary?: string;
 }
+
+export type ChatSender = { id: string; display_name: string; employee_id?: string } & (
+  { kind: "human" } | { kind: "agent"; agent_id: string }
+);
 
 export interface AgentChatParams {
   task_id: string;

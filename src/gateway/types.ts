@@ -16,6 +16,7 @@ export interface AgentConn {
   deviceKeyID?: string; // 设备密钥连接记录 key id，吊销时按此踢线
   boundConnectorID?: string;
   peerIdentity?: string; // Server-internal endpoint generation, from a scoped device key only.
+  unifiedChat?: boolean;
   lastDbTouch?: number; // agents 表状态落库节流用
   lastRegistryTouch?: number; // 注册表刷新节流用
   ip?: string; // AgentClient 连接远端 IP（X-Forwarded-For 优先，否则 socket 远端）
@@ -51,6 +52,7 @@ export interface TaskState {
   agentID: string;
   ownerID: string;
   sessionID: string;
+  chatRequestID?: string; // Negotiated delivery awaiting an RPC response.
   timer: NodeJS.Timeout;
   createdAt: number;
   expiresAt?: number;
@@ -98,6 +100,7 @@ export const MAX_GROUP_FANOUT = 8;
 
 export interface PendingEntry {
   user: UserConn;
+  clientID?: string; // Original browser RPC id, scoped to its connection.
   timer: NodeJS.Timeout; // agent 不应答时兜底，防泄漏
   taskID?: string; // agent.chat 转发携带：agent 以错误响应拒绝时用于清理任务条目
 }

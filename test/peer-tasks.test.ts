@@ -14,11 +14,11 @@ type Result = Omit<Receipt, "duplicate"> & {
 };
 const options = { skip: process.env.AGENT_MANAGE_TEST_DATABASE_URL ? false : "requires isolated MySQL" };
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, pendingTimeoutMs?: number) {
   const url = process.env.AGENT_MANAGE_TEST_DATABASE_URL!;
   const db = new Db(url);
   const other = new Db(url); // Independent pool and progress buffer, as on another gateway.
-  const hub = new Hub(60_000, 60_000, 300_000);
+  const hub = new Hub(60_000, 60_000, 300_000, pendingTimeoutMs);
   hub.db = db;
   const owner_id = randomUUID(), brand_id = randomUUID();
   const owners = new Set<string>([owner_id]);
@@ -64,6 +64,25 @@ async function fixture(t: TestContext) {
       session_id: task.session_id, agent_id: peer.agent_id, content: proto.textContent(text), ...extra });
   return { db, other, hub, a, b, c, connect, rpc, create, get, progress };
 }
+
+test("an unanswered unified chat fails before task expiry and cancels the executor once", options, async t => {
+  const { hub, a, b, create, get, progress } = await fixture(t, 50);
+  const target = hub.getAgent(b.peer.agent_id)!;
+  target.unifiedChat = true;
+  const receipt = await create("unanswered");
+  const { task_id } = receipt;
+  for (let i = 0; i < 100 && !a.received("agent.task.result").length; i++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const result = await get(task_id);
+  assert.equal(result.status, "failed");
+  assert.match(result.error!, /接单超时/);
+  assert.equal(hub.chatReceipts.waiting(task_id), false);
+  assert.equal(b.received("agent.cancel").length, 1);
+  await progress(receipt, "late", { done:true });
+  assert.equal(a.received("agent.task.result").length, 1);
+  assert.equal((await get(task_id)).text, "");
+});
 
 test("peer task rejects spoofed sender, ambiguous IDs, invalid sizes and timeouts before querying storage", async () => {
   const actor = { identity: randomUUID(), agent_id: "one" } as Peer;

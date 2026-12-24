@@ -81,13 +81,17 @@ async function deliver(hub: Hub, db: Db, id: string, identity: string, method: s
   }
 }
 
-type End = { status: Exclude<Status, "running">; error?: string; cancelTarget?: boolean };
+type End = { status: Exclude<Status, "running">; error?: string; cancelTarget?: boolean; targetIdentity?: string };
+export function failPeerDelivery(hub: Hub, db: Db, taskID: string, targetIdentity: string, error: string) {
+  return checkpoint(hub, db, taskID, { status: "failed", error, targetIdentity, cancelTarget: true });
+}
 async function checkpoint(hub: Hub, db: Db, taskID: string, end?: End): Promise<Row | undefined> {
   const cache = pending(db);
   let taken: Delta | undefined;
   let terminal = false;
   const row = await db.withTransaction(async conn => {
     const r = await read(conn, "task_id = ? FOR UPDATE", [taskID]);
+    if (end?.targetIdentity && r?.target_identity !== end.targetIdentity) return;
     if (!r || r.status !== "running") {
       cache.delete(taskID);
       return r;

@@ -5,6 +5,7 @@ import type { Db, DbAgent, DbAgentBrand } from "../db.ts";
 import * as proto from "../protocol.ts";
 import type { Hub } from "./hub.ts";
 import type { AgentConn } from "./types.ts";
+import { chatRequestID } from "./chat-receipts.ts";
 
 export class PeerError extends Error {
   code: number;
@@ -168,7 +169,26 @@ export async function peerDirectory(hub: Hub, db: Db, source: Peer, p: Record<st
 // notification must never reach a new endpoint even if public IDs are reused.
 export function deliverPeer(hub: Hub, id: string, identity: string, msg: proto.Message): boolean {
   const a = hub.getAgent(id);
-  return !!a && live(a,identity) && hub.trySend(a.ws,msg);
+  if (!a || !live(a,identity)) return false;
+  // Negotiate at the last hop. Only this gateway owns the live socket, even
+  // when the task was created on a different instance.
+  if (a.unifiedChat && msg.method === proto.METHOD_AGENT_CHAT) {
+    const p = proto.decodeParams<proto.AgentChatParams>(msg);
+    const sender = p.metadata?.sender as Omit<Extract<proto.ChatSender, { kind: "agent" }>, "id">;
+    if (sender?.kind !== "agent" || !sender.agent_id || p.agent_id !== id || !p.task_id?.startsWith("peer-")) return false;
+    const requestID = chatRequestID();
+    if (!hub.chatReceipts.track(requestID, p.task_id, a, true)) return false;
+    const request = proto.newRequest(requestID, msg.method, {
+      ...p, metadata: { ...p.metadata, sender: { ...sender, id: sender.agent_id } satisfies proto.ChatSender },
+    });
+    if (hub.trySend(a.ws, request)) return true;
+    hub.chatReceipts.cancel(p.task_id, a);
+    return false;
+  }
+  if (a.unifiedChat && msg.method === proto.METHOD_AGENT_CANCEL) {
+    hub.chatReceipts.cancel(proto.decodeParams<proto.AgentCancelParams>(msg).task_id, a);
+  }
+  return hub.trySend(a.ws,msg);
 }
 
 export async function notifyPeer(hub: Hub, target: Peer, method: string, params: unknown): Promise<void> {

@@ -16,6 +16,7 @@ import { logger } from "./util.ts";
 export interface RegisteredAgent {
   id: string;
   peer_identity?: string;
+  unified_chat?: boolean;
   owner_id: string;
   name: string;
   status: string;

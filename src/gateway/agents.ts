@@ -834,6 +834,8 @@ export async function handleAgentRegister(hub: Hub, base: AgentConn, request: pr
     alive: true,
     deviceKeyID: base.deviceKeyID,
     peerIdentity: base.peerIdentity,
+    unifiedChat: !!profile && Array.isArray(request.protocol_features)
+      && request.protocol_features.includes(proto.UNIFIED_CHAT_V1),
     ip: base.ip,
     brandID: profile?.brand_id ?? brand?.id ?? row?.brand_id ?? undefined,
     connectorID: row?.connector_id ?? undefined,
@@ -851,6 +853,7 @@ export async function handleAgentRegister(hub: Hub, base: AgentConn, request: pr
   sendMsg(base.ws, proto.newResponse(msg.id ?? "", {
     status: "ok",
     server_time: proto.rfc3339Now(),
+    ...(a.unifiedChat ? { protocol_features: [proto.UNIFIED_CHAT_V1] } : {}),
   } satisfies proto.RegisterResult));
 }
 

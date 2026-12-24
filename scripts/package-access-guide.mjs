@@ -8,12 +8,15 @@ import { execFileSync } from 'node:child_process';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const nativeOnly = process.argv.includes('--native');
-const directVersion = '1.1.6';
+const directVersion = '1.1.8';
+const replyFile = 'docs/unified-chat-reply.md';
 const output = nativeOnly ? path.join(root, 'dist', 'releases', directVersion) : path.join(root, 'dist');
 const name = nativeOnly ? 'YwMatrix-' + directVersion + '-Native-Access' : 'YwMatrix-Agent-Access';
 const pages = new Map([
     ['docs/agent-access.md', { title: '接入指南', html: 'index.html' }],
     ['docs/native-employee.md', { title: '自主通信', html: 'docs/native-employee.html' }],
+    [replyFile, { title: '统一接单答复', html: 'docs/unified-chat-reply.html' }],
+    ['docs/workbench-chat.md', { title: '单聊与互调', html: 'docs/workbench-chat.html' }],
     ['docs/agent-gateway-api.md', { title: '网关 API', html: 'docs/agent-gateway-api.html' }],
     ['docs/agent-local-transports.md', { title: '本地传输', html: 'docs/agent-local-transports.html' }],
     ['docs/agent-feature-api.md', { title: '功能 API', html: 'docs/agent-feature-api.html' }],
@@ -24,9 +27,11 @@ const examples = ['examples/direct-agent.mjs', 'examples/native-employee.mjs', '
 if (nativeOnly) {
     pages.clear();
     pages.set('docs/native-quickstart.md', { title: '联调步骤', html: 'index.html' });
-    pages.set('docs/native-confirmation.md', { title: '八项技术答复', html: 'docs/native-confirmation.html' });
+    pages.set(replyFile, { title: '统一接单答复', html: 'docs/unified-chat-reply.html' });
     pages.set('docs/native-employee.md', { title: '自主通信协议', html: 'docs/native-employee.html' });
+    pages.set('docs/workbench-chat.md', { title: '单聊与互调', html: 'docs/workbench-chat.html' });
     pages.set('docs/agent-gateway-api.md', { title: '网关 API', html: 'docs/agent-gateway-api.html' });
+    pages.set('docs/native-confirmation.md', { title: '1.1.6 实测记录', html: 'docs/native-confirmation.html' });
     examples.splice(2);
 }
 const files = new Map();
@@ -128,7 +133,7 @@ function render(file, markdown) {
     const nav = [...pages.values()].map(target => '<a href="' + relative(page.html, target.html) + '"' +
         (target === page ? ' aria-current="page"' : '') + '>' + target.title + '</a>').join('');
     const note = page.html !== 'index.html' ? '' : nativeOnly
-        ? '<p class="notice">先完整解压。使用 Node.js 24 运行示例，无需安装 AgentClient 或 npm 依赖。请为每个岗位分别签发专属密钥。</p>'
+        ? '<p class="notice">YwMatrix ' + directVersion + '　请先完整解压。每个实例使用自己的智能体凭证。示例使用 Node.js 24，无需安装 AgentClient 或 npm 依赖。</p>'
         : '<p class="notice">解压完整目录后，可在浏览器中离线阅读和搜索各页正文。直连示例可在解压目录中运行。提到 src/ 或 test/ 的命令需要项目源码和相应依赖。</p>';
     const sampleLinks = examples.map(sample => '<a href="' + relative(page.html, sample) + '" download>' + path.basename(sample) + '</a>').join('');
     return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
@@ -202,14 +207,13 @@ function standalone() {
     return html;
 }
 
-// A forwarding copy of the eight answers must remain usable without the ZIP.
+// The forwarding copy must remain usable without the ZIP or its other files.
 function standaloneReply() {
-    const reply = pages.get('docs/native-confirmation.md');
+    const reply = pages.get(replyFile);
     const header = files.get(reply.html).split('<header>')[0];
-    const body = reply.body.replace(/<code>(https:\/\/[a-zA-Z0-9.-]+(?::[0-9]{1,5})?\/(?:admin#keys)?)<\/code>/g,
-        '<a href="$1" rel="noreferrer">$1</a>');
-    return header + '<header><nav><b>YwMatrix</b><span>' + directVersion + '　/　数字员工自主通信</span></nav></header>' +
-        '<div class="shell"><aside><b>技术确认答复</b>' + reply.contents +
+    const body = reply.body.replace(/<a href="[^"]+">([^<]+)<\/a>/g, '$1');
+    return header + '<header><nav><b>YwMatrix</b><span>' + directVersion + '　/　统一接单协议</span></nav></header>' +
+        '<div class="shell"><aside><b>接入确认答复</b>' + reply.contents +
         '</aside><main>' + body + '</main></div></body></html>\n';
 }
 
@@ -250,7 +254,7 @@ try {
         const folder = path.join(root, 'dist', 'partner-communication');
         fs.mkdirSync(folder, {recursive:true});
         const reply = path.join(folder, 'YwMatrix-' + directVersion + '-接入确认答复');
-        fs.writeFileSync(reply + '.md', files.get('docs/native-confirmation.md'));
+        fs.writeFileSync(reply + '.md', files.get(replyFile).replace(localLink, '$1'));
         fs.writeFileSync(reply + '.html', standaloneReply());
     }
     fs.writeFileSync(archive + '.sha256', digest + '  ' + path.basename(archive) + '\n');

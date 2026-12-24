@@ -9,6 +9,8 @@ import { Bus, type RegisteredAgent } from "../bus.ts";
 import type { AttachmentStore } from "../storage.ts";
 import { Metrics } from "../metrics.ts";
 import { RateLimiter } from "../ratelimit.ts";
+import { ChatReceipts, isChatRequest } from "./chat-receipts.ts";
+import { failPeerDelivery } from "./peer-tasks.ts";
 import {
   type AgentConn, type PendingPair, type UserConn, type TaskState, type InvocationRecord,
   type PendingEntry, type TaskBuffer, type BufferedInteractionChunk,
@@ -40,6 +42,7 @@ export class Hub {
   connectors = new Map<string, AgentConn>(); // connector 模式 client 连接（id = connector_id）
   pendingPairs = new Map<string, PendingPair>(); // 待审批的配对连接（id = connector_id）
   pendingRequests = new Map<string, PendingEntry>();
+  readonly chatReceipts: ChatReceipts;
   tasks = new Map<string, TaskState>();
   taskBuffers = new Map<string, TaskBuffer>();
   private sessionWrites = new Map<string, Promise<unknown>>();
@@ -84,6 +87,16 @@ export class Hub {
     this.userTimeoutMs = userTimeoutMs;
     this.taskTimeoutMs = taskTimeoutMs;
     this.pendingTimeoutMs = pendingTimeoutMs;
+    this.chatReceipts = new ChatReceipts(pendingTimeoutMs, (r, reason) => {
+      if (r.peer) {
+        if (this.db && r.agent.peerIdentity) {
+          void failPeerDelivery(this, this.db, r.taskID, r.agent.peerIdentity, reason)
+            .catch(() => logger.warn("could not mark unacknowledged peer task failed", { task_id: r.taskID }));
+        }
+      } else {
+        this.replyToUser(r.id, proto.newErrorResponse(r.id, proto.ERR_INTERNAL_ERROR, reason));
+      }
+    });
     this.checker = setInterval(() => this.heartbeatCheck(), 30_000);
     this.checker.unref();
     this.metrics.counter("ywm_tasks_created_total", "Tasks created by users");
@@ -156,6 +169,7 @@ export class Hub {
   // 短暂宽限后关闭，让 flush 的异步写入落地。
   shutdown(): void {
     this.draining = true;
+    this.chatReceipts.clear();
     for (const pending of this.pendingFinalMessages.values()) {
       if (pending.retryTimer) clearTimeout(pending.retryTimer);
       pending.retryTimer = undefined;
@@ -173,7 +187,7 @@ export class Hub {
     for (const [reqID, p] of this.pendingRequests) {
       clearTimeout(p.timer);
       try {
-        p.user.ws.send(JSON.stringify(proto.newErrorResponse(reqID, proto.ERR_INTERNAL_ERROR, "server shutting down")));
+        p.user.ws.send(JSON.stringify(proto.newErrorResponse(p.clientID ?? reqID, proto.ERR_INTERNAL_ERROR, "server shutting down")));
       } catch { /* 连接可能已断开 */ }
     }
     this.pendingRequests.clear();
@@ -218,10 +232,10 @@ export class Hub {
     }
   }
 
-  // 用户连接消失时清掉它名下所有待应答请求
+  // 统一接单还需按投递 ID 处理拒单和超时，浏览器断线后保留到回执或超时。
   private dropPendingFor(ws: WebSocket): void {
     for (const [reqID, p] of this.pendingRequests) {
-      if (p.user.ws === ws) {
+      if (p.user.ws === ws && !p.clientID) {
         clearTimeout(p.timer);
         this.pendingRequests.delete(reqID);
       }
@@ -232,6 +246,7 @@ export class Hub {
     return {
       id: a.id,
       peer_identity: a.peerIdentity,
+      unified_chat: a.unifiedChat || undefined,
       owner_id: a.ownerID,
       name: a.name,
       status: a.status || proto.AGENT_STATUS_ONLINE,
@@ -257,6 +272,8 @@ export class Hub {
   }
 
   registerAgent(a: AgentConn): void {
+    const previous = this.agents.get(a.id);
+    if (previous?.unifiedChat && previous !== a) this.chatReceipts.disconnect(previous);
     a.lastHeartbeat = Date.now();
     this.agents.set(a.id, a);
     this.invalidateAgentNames(a.ownerID);
@@ -284,7 +301,9 @@ export class Hub {
   }
 
   unregisterAgent(id: string): void {
-    const ownerID = this.agents.get(id)?.ownerID ?? "";
+    const agent = this.agents.get(id);
+    if (agent?.unifiedChat) this.chatReceipts.disconnect(agent);
+    const ownerID = agent?.ownerID ?? "";
     this.agents.delete(id);
     if (ownerID !== "") this.invalidateAgentNames(ownerID);
     if (this.bus) {
@@ -437,13 +456,13 @@ export class Hub {
   }
 
   // 跨实例解析 agent：先查本地连接，再查注册表
-  async resolveAgent(agentID: string): Promise<{ id: string; ownerID: string } | undefined> {
+  async resolveAgent(agentID: string): Promise<{ id: string; ownerID: string; unifiedChat?: boolean } | undefined> {
     const local = this.agents.get(agentID);
-    if (local) return { id: agentID, ownerID: local.ownerID };
+    if (local) return { id: agentID, ownerID: local.ownerID, unifiedChat: local.unifiedChat };
     if (this.bus) {
       try {
         const remote = await this.bus.getAgent(agentID);
-        if (remote) return { id: agentID, ownerID: remote.owner_id };
+        if (remote) return { id: agentID, ownerID: remote.owner_id, unifiedChat: remote.unified_chat };
       } catch (e) {
         logger.error("registry get failed", { error: String(e) });
       }
@@ -681,9 +700,8 @@ export class Hub {
       && (msg.params as { agent_id?: string }).agent_id === undefined) {
       (msg.params as Record<string, unknown>).agent_id = agentID;
     }
-    const agent = this.getAgent(agentID);
-    if (agent) {
-      this.trySend(agent.ws, msg);
+    if (this.getAgent(agentID)) {
+      this.deliverToLocalAgent(agentID, msg);
       return;
     }
     if (this.bus) {
@@ -715,6 +733,11 @@ export class Hub {
     }
   }
 
+  replyToUser(id: string, msg: proto.Message): void {
+    if (msg.error) this.cleanupRejectedTask(id, msg.error.message ?? "");
+    this.forwardToPendingUser(id, msg);
+  }
+
   forwardToPendingUser(id: string, msg: proto.Message): void {
     if (this.deliverToLocalPending(id, msg)) return;
     if (this.bus) {
@@ -724,13 +747,24 @@ export class Hub {
   }
 
   deliverToLocalAgent(agentID: string, msg: proto.Message, sourceInstance?: string): void {
+    const agent = this.agents.get(agentID);
+    const taskID = (msg.params as proto.AgentChatParams)?.task_id;
+    if (msg.method === proto.METHOD_AGENT_CHAT && isChatRequest(msg.id)) {
+      if (!agent?.unifiedChat || !agent.peerIdentity || agent.approval !== "approved" ||
+          !this.chatReceipts.track(msg.id, taskID, agent, false)) {
+        this.replyToUser(msg.id, proto.newErrorResponse(msg.id, proto.ERR_AGENT_NOT_FOUND, "智能体接单状态已变化"));
+        return;
+      }
+    }
+    if (agent && msg.method === proto.METHOD_AGENT_CANCEL) this.chatReceipts.cancel(taskID, agent);
     if (sourceInstance && msg.method === proto.METHOD_AGENT_CHAT) {
-      const taskID = (msg.params as proto.AgentChatParams)?.task_id;
       if (taskID) this.remoteTaskAuthorities.set(taskID, { instanceID: sourceInstance, agentID, expiresAt: Date.now() + 3_600_000 });
       for (const [id, route] of this.remoteTaskAuthorities) if (route.expiresAt < Date.now()) this.remoteTaskAuthorities.delete(id);
     }
-    const agent = this.agents.get(agentID);
-    if (agent) this.trySend(agent.ws, msg);
+    if (agent && !this.trySend(agent.ws, msg) && msg.method === proto.METHOD_AGENT_CHAT && isChatRequest(msg.id)) {
+      this.chatReceipts.cancel(taskID, agent);
+      this.replyToUser(msg.id, proto.newErrorResponse(msg.id, proto.ERR_AGENT_NOT_FOUND, "智能体未能接收任务"));
+    }
   }
 
   routeProgressToAuthority(agentID: string, value: proto.ProgressValue): boolean {
@@ -747,21 +781,30 @@ export class Hub {
     if (!p) return false;
     clearTimeout(p.timer);
     this.pendingRequests.delete(id);
-    this.trySend(p.user.ws, msg);
+    const task = p.taskID && this.tasks.get(p.taskID);
+    if (task && task.chatRequestID === id) delete task.chatRequestID;
+    this.trySend(p.user.ws, p.clientID ? { ...msg, id: p.clientID } : msg);
     return true;
   }
 
-  trackPendingRequest(id: string, user: UserConn, taskID?: string): void {
+  trackPendingRequest(id: string, user: UserConn, taskID?: string, clientID?: string): void {
     const old = this.pendingRequests.get(id);
     if (old) clearTimeout(old.timer);
+    const task = clientID && taskID && this.tasks.get(taskID);
+    if (task) task.chatRequestID = id;
     // agent 不应答时兜底：回错误并删条目，防止 pendingRequests 无限增长
     const timer = setTimeout(() => {
+      if (task && taskID && this.tasks.get(taskID) === task) {
+        this.cleanupRejectedTask(id, "等待智能体接单超时");
+        this.forwardToAgent(task.agentID, proto.newNotification(proto.METHOD_AGENT_CANCEL,
+          { task_id: taskID, session_id: task.sessionID }));
+      }
       if (!this.pendingRequests.delete(id)) return;
       logger.warn("pending request timeout", { request_id: id });
-      this.trySend(user.ws, proto.newErrorResponse(id, proto.ERR_INTERNAL_ERROR, "request timeout"));
+      this.trySend(user.ws, proto.newErrorResponse(clientID ?? id, proto.ERR_INTERNAL_ERROR, clientID ? "等待智能体接单超时" : "request timeout"));
     }, this.pendingTimeoutMs);
     timer.unref();
-    this.pendingRequests.set(id, { user, timer, taskID });
+    this.pendingRequests.set(id, { user, timer, taskID, clientID });
   }
 
   // agent 以 JSON-RPC 错误响应拒绝 agent.chat 时（1:1 路径带请求 id）：
@@ -770,6 +813,7 @@ export class Hub {
     const p = this.pendingRequests.get(requestID);
     if (!p || !p.taskID) return;
     const ts = this.tasks.get(p.taskID);
+    if (p.clientID && ts?.chatRequestID !== requestID) return;
     if (ts) this.notifySubtaskResult(p.taskID, ts, reason);
     this.finishRun(p.taskID, "failed", reason);
     this.observeTaskEnd(p.taskID, "failed");
@@ -1250,6 +1294,8 @@ export class Hub {
     for (const id of selected) {
       const ts = this.tasks.get(id);
       if (!ts) continue;
+      if (ts.chatRequestID) this.deliverToLocalPending(ts.chatRequestID,
+        proto.newErrorResponse(ts.chatRequestID, proto.ERR_TASK_CANCELLED, reason));
       this.finishRun(id, "cancelled", reason);
       if (this.db && id.startsWith(`${params.task_id}:`)) {
         void this.db.finishRun(id, "cancelled", reason, Date.now()).catch((e) => logger.error("run cancellation failed", { error: String(e) }));
@@ -1368,6 +1414,8 @@ export class Hub {
   private taskTimeoutCallback(taskID: string): void {
     const ts = this.tasks.get(taskID);
     if (!ts) return;
+    if (ts.chatRequestID) this.deliverToLocalPending(ts.chatRequestID,
+      proto.newErrorResponse(ts.chatRequestID, proto.ERR_AGENT_TIMEOUT, "任务超时"));
     this.observeTaskEnd(taskID, "timeout");
     this.finishRun(taskID, "timeout", "任务超时");
     this.settleWaiters(taskID, "任务超时");

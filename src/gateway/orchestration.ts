@@ -6,6 +6,7 @@ import type { Db } from "../db.ts";
 import { logger } from "../util.ts";
 import type { Hub } from "./hub.ts";
 import { sendMsg, sendError } from "./hub.ts";
+import { chatRequestID } from "./chat-receipts.ts";
 import { activeGroupTargets } from "./groups.ts";
 import type { AgentConn, UserConn, TaskState, InvocationRecord } from "./types.ts";
 import {
@@ -49,19 +50,25 @@ export async function handleTaskCreate(hub: Hub, user: UserConn, msg: proto.Mess
     sendError(user.ws, msg.id, proto.ERR_UNAUTHORIZED, "not authorized to manage this agent");
     return;
   }
-  const shared = agent.ownerID !== user.userID;
-  if (shared || await hub.db?.getDigitalEmployee(agent.id)) {
+  const published = agent.ownerID !== user.userID || !!await hub.db?.getDigitalEmployee(agent.id);
+  const unified = agent.unifiedChat && params.type === "chat";
+  if (unified && (typeof msg.id !== "string" || !msg.id.trim())) {
+    sendError(user.ws, msg.id, proto.ERR_INVALID_REQUEST, "chat requires a request id"); return;
+  }
+  if (published) {
     if (!expectedExistingSession || !params.session_id || params.type !== "chat" ||
         params.context_id || params.metadata?.workdir || params.metadata?.command) {
       sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "请在自己的数字员工会话中发送消息"); return;
     }
+    const { client_message_id, history, attachments } = params.metadata ?? {};
+    params.metadata = { client_message_id, history, attachments };
+  }
+  if (published || unified) {
     const sender = await hub.db?.directoryUser(user.userID);
     if (!sender) { sendError(user.ws, msg.id, proto.ERR_UNAUTHORIZED, "员工身份不可用"); return; }
-    // Only the gateway can assert who is calling a published employee.
-    const { client_message_id, history, attachments } = params.metadata ?? {};
-    params.metadata = { client_message_id, history, attachments, sender: {
-      id: sender.id, employee_id: sender.employee_id, display_name: sender.display_name,
-    } };
+    const identity = { id: sender.id, employee_id: sender.employee_id, display_name: sender.display_name };
+    params.metadata = { ...params.metadata, sender: unified
+      ? { ...identity, kind: "human" } satisfies proto.ChatSender : identity };
   }
   // 待审批 agent 不接任务（仅本地连接可能处于 pending；注册表里的都已批准）
   if (hub.getAgent(params.agent_id ?? "")?.approval === "pending") {
@@ -81,9 +88,11 @@ export async function handleTaskCreate(hub: Hub, user: UserConn, msg: proto.Mess
     sendError(user.ws, msg.id, proto.ERR_TASK_CANCELLED, "task ended before dispatch");
     return;
   }
-  if (msg.id) hub.trackPendingRequest(msg.id, user, params.task_id);
+  // Two browsers may use the same JSON-RPC id concurrently.
+  const deliveryID = unified ? chatRequestID() : msg.id ?? "";
+  if (msg.id) hub.trackPendingRequest(deliveryID, user, params.task_id, unified ? msg.id : undefined);
 
-  hub.forwardToAgent(params.agent_id ?? "", proto.newRequest(msg.id ?? "", proto.METHOD_AGENT_CHAT, {
+  hub.forwardToAgent(params.agent_id ?? "", proto.newRequest(deliveryID, proto.METHOD_AGENT_CHAT, {
     task_id: params.task_id,
     session_id: sessionID,
     context_id: params.context_id,

@@ -6,6 +6,7 @@ import type { Db } from "../db.ts";
 import type { Hub } from "./hub.ts";
 import { sendMsg, sendError, withDb } from "./hub.ts";
 import { peerProgress, peerRequest } from "./peer-dispatch.ts";
+import { chatResponse, isChatRequest } from "./chat-receipts.ts";
 import type { AgentConn, UserConn } from "./types.ts";
 import {
   handleSessionList, handleSessionCreate, handleSessionRename, handleSessionSetWorkdir,
@@ -301,8 +302,11 @@ export function handleAgentMessage(hub: Hub, agent: AgentConn, raw: string): voi
       const params = proto.decodeParams<proto.ProgressParams>(msg);
       const value = params.value;
       if (!value || typeof value !== "object") break;
+      // Only a correlated RPC reply can acknowledge a negotiated task.
+      if (hub.chatReceipts.waiting(value.task_id)) break;
       if (!value.agent_id) value.agent_id = agent.id;
       if (typeof value.task_id === "string" && value.task_id.startsWith("peer-")) {
+        if (value.type === "accepted" && hub.getAgent(agent.id)?.unifiedChat) break;
         if (params.token === value.task_id) peerProgress(hub, agent, value, Buffer.byteLength(raw));
         break;
       }
@@ -313,6 +317,7 @@ export function handleAgentMessage(hub: Hub, agent: AgentConn, raw: string): voi
       let src: AgentConn;
       if (value.agent_id === agent.id) {
         src = hub.agents.get(value.agent_id) ?? agent;
+        if (src.ws !== agent.ws) break;
       } else {
         const hosted = hub.agents.get(value.agent_id);
         if (!hosted || hosted.ws !== agent.ws) {
@@ -335,10 +340,23 @@ export function handleAgentMessage(hub: Hub, agent: AgentConn, raw: string): voi
         if (msg.id) sendError(agent.ws, msg.id, proto.ERR_METHOD_NOT_FOUND, "unknown agent method");
         break;
       }
-      if (msg.id) {
-        // agent 以错误响应拒绝 agent.chat：先清理关联任务条目（条目随后即被删除）
-        if (msg.error) hub.cleanupRejectedTask(msg.id, msg.error.message ?? "");
-        hub.forwardToPendingUser(msg.id, msg);
+      if (isChatRequest(msg.id)) {
+        const receipt = hub.chatReceipts.take(agent, msg.id);
+        if (!receipt || hub.getAgent(agent.id) !== receipt.agent) break;
+        const response = chatResponse(receipt, msg);
+        if (!receipt.peer) {
+          hub.replyToUser(receipt.id, response);
+          break;
+        }
+        // Use the same ordered, authorized queue as subsequent progress frames.
+        peerProgress(hub, agent, {
+          task_id: receipt.taskID, agent_id: agent.id,
+          ...(response.error
+            ? { kind: proto.PROGRESS_KIND_END, error: response.error.message, done: true }
+            : { kind: proto.PROGRESS_KIND_BEGIN, type: "accepted", done: false }),
+        }, Buffer.byteLength(raw));
+      } else if (msg.id) {
+        hub.replyToUser(msg.id, msg);
       }
     }
   }
@@ -418,6 +436,11 @@ export function handleUserMessage(hub: Hub, user: UserConn, raw: string): void {
     return;
   }
   user.lastHeartbeat = Date.now();
+
+  if (isChatRequest(msg.id)) {
+    sendError(user.ws, msg.id, proto.ERR_INVALID_REQUEST, "reserved request id");
+    return;
+  }
 
   if (msg.jsonrpc !== proto.VERSION) {
     sendError(user.ws, msg.id, proto.ERR_INVALID_REQUEST, "invalid jsonrpc version");

@@ -1,6 +1,6 @@
 # 数字员工自主通信接入指南
 
-**1.1.6　·　原生直连　·　每个实例独立使用一条 WebSocket**
+**1.1.8　·　原生直连　·　每个实例独立使用一条 WebSocket**
 
 程序只需配置网关地址 `YWM_GATEWAY` 和本实例的智能体凭证 `YWM_DEVICE_KEY`。实例 ID 和品牌由网关在首帧认证成功后返回，示例程序据此自动发送注册请求。操作步骤见 [快速联调指南](native-quickstart.md)。
 
@@ -41,7 +41,7 @@
 1. 登录目标网关，进入 **接入凭证**（`/admin#keys`），默认打开 **智能体凭证**。另一个选项“设备凭证”供普通设备使用。联调入口示例为 `https://gateway.example.com:8443/admin#keys`。分步示例见 [四岗联调指南](native-quickstart.md)。
 2. 选择 **新建直连实例**，填写“凭证备注名”和“新实例 ID”。实例 ID 全局唯一，使用 1 至 128 位英文字母、数字、点、下划线或短横线。选择已启用的品牌，核对页面显示的品牌名和 `brand_id`。选择已有直连实例时，沿用其原品牌。
 3. 点击 **创建智能体凭证**，核对实例和品牌后点击 **确认创建**。点击 **复制**，将完整的 `amk_` 凭证保存到对应程序的安全配置，再点击 **我已保存**。明文只展示一次。示例程序仍用 `YWM_DEVICE_KEY` 读取此值。
-4. 品牌目录非空时，新建实例须选择启用的品牌。若全部停用，请联系管理员启用品牌。目录为空时可不选。页面显示的实例 ID 和品牌 ID 供核对，无需写入 1.1.6 示例程序。
+4. 品牌目录非空时，新建实例须选择启用的品牌。若全部停用，请联系管理员启用品牌。目录为空时可不选。页面显示的实例 ID 和品牌 ID 供核对，无需写入示例程序。
 
 ### 审批和可见范围
 
@@ -51,7 +51,7 @@
 
 ### 通过管理工具配置
 
-`brand.list` 仅支持经用户 JWT 认证的 `/ws/admin` 连接和已通过 `connector.hello` 报到的 Connector。用户端从 `result.brands` 选取 `disabled=false` 的条目，将该条目的 `id` 用作 `brand_id`。原生智能体连接不能调用 `brand.list`。1.1.6 的 `auth` 响应只提供本实例的品牌信息。
+`brand.list` 仅支持经用户 JWT 认证的 `/ws/admin` 连接和已通过 `connector.hello` 报到的 Connector。用户端从 `result.brands` 选取 `disabled=false` 的条目，将该条目的 `id` 用作 `brand_id`。原生智能体连接不能调用 `brand.list`。`auth` 响应只提供本实例的品牌信息。
 
 **可选的目录查询，仅在配置阶段使用。** 在已认证的账号连接上发送以下请求。第二行是返回的一个条目节选。管理页已经代为查询，使用网页创建智能体凭证时无需再写查询代码。
 
@@ -66,7 +66,7 @@
 {"jsonrpc":"2.0","id":"brands-1","error":{"code":-32004,"message":"connector connections only"}}
 ```
 
-管理工具通过用户 JWT 连接调用 `device_key.create`。`name` 对应凭证备注名，`agent_id` 标识要绑定的实例，`brand_id` 填品牌 ID。`result.key` 是智能体凭证明文，`result.id` 是供管理和吊销使用的记录 ID。1.1.6 签发智能体凭证的响应还会返回所绑定的品牌 ID 和品牌名。下文的 `<BRAND_ID>` 代表从当前网关获取的实际品牌 ID。
+管理工具通过用户 JWT 连接调用 `device_key.create`。`name` 对应凭证备注名，`agent_id` 标识要绑定的实例，`brand_id` 填品牌 ID。`result.key` 是智能体凭证明文，`result.id` 是供管理和吊销使用的记录 ID。从 1.1.6 起，签发智能体凭证的响应还会返回所绑定的品牌 ID 和品牌名。下文的 `<BRAND_ID>` 代表从当前网关获取的实际品牌 ID。
 
 ```jsonl
 {"jsonrpc":"2.0","id":"key-a","method":"device_key.create","params":{"name":"巡检 A 专属","agent_id":"patrol-a","brand_id":"<BRAND_ID>"}}
@@ -79,15 +79,15 @@
 
 HTTPS 示例为 `wss://gateway.example.com:8443/ws/agent`。内网 HTTP 服务使用 `ws://<实际主机>:端口/ws/agent`，启用 HTTPS 时使用 `wss://`。请替换实际主机和端口。
 
-### 1.1.6 的首帧认证和注册
+### 首帧认证和注册
 
-连接后 10 秒内发送 `auth`。收到相同请求 ID 的成功响应后，取出 `result` 中的实例信息，发送 `system.register`。**认证和注册仍是两步。** 示例程序会在注册时带回取得的两个 ID。下例展示智能体凭证支持的最简注册方式，`params` 为空对象。四行依次为认证请求、认证响应、注册请求和注册响应。名称和能力仅作示意。
+连接后 10 秒内发送 `auth`。收到相同请求 ID 的成功响应后，取出 `result` 中的实例信息，发送 `system.register`。**认证和注册仍是两步。** 示例程序在注册时带回取得的两个 ID，下例省略这两个可选字段。四行依次为认证请求、认证响应、注册请求和注册响应。
 
 ```jsonl
 {"jsonrpc":"2.0","id":"auth-a","method":"auth","params":{"key":"<DEVICE_KEY_A>"}}
 {"jsonrpc":"2.0","id":"auth-a","result":{"status":"ok","agent_id":"patrol-a","brand_id":"<BRAND_ID>","brand_name":"数字员工","name":"数字员工","capabilities":[],"approval_status":"approved"}}
-{"jsonrpc":"2.0","id":"reg-a","method":"system.register","params":{}}
-{"jsonrpc":"2.0","id":"reg-a","result":{"status":"ok","server_time":"2026-01-05T08:00:00.000Z"}}
+{"jsonrpc":"2.0","id":"reg-a","method":"system.register","params":{"protocol_features":["unified_chat_v1"]}}
+{"jsonrpc":"2.0","id":"reg-a","result":{"status":"ok","server_time":"2026-01-05T08:00:00.000Z","protocol_features":["unified_chat_v1"]}}
 ```
 
 | `auth.result` 字段 | 读取方式 |
@@ -98,7 +98,8 @@ HTTPS 示例为 `wss://gateway.example.com:8443/ws/agent`。内网 HTTP 服务�
 | `name`、`capabilities` | 实例名称和能力数组，可用于注册。`name` 是实例名称，凭证备注名只用于管理。能力数组可以为空 |
 | `approval_status` | `approved` 表示已批准，`pending` 表示待审批。注册成功仍须获批才可收发 |
 
-- **专属凭证**　1.1.6 可以省略 `system.register.params.agent_id` 和 `brand_id`。网关按凭证绑定关系补全并校验，显式传值不匹配会拒绝注册。无需另查品牌目录。
+- **专属凭证**　从 1.1.6 起可以省略 `system.register.params.agent_id` 和 `brand_id`。网关按凭证绑定关系补全并校验，显式传值不匹配会拒绝注册。无需另查品牌目录。
+- **统一接单**　从 1.1.8 起，接收方在每次注册时发送 `protocol_features:["unified_chat_v1"]`。本次成功响应的 `result.protocol_features` 数组包含该值才启用。不要沿用上次连接的结果。该字段独立于品牌业务能力 `capabilities`。使用 `params:{}` 或连接未确认该特性的网关时，按 [兼容模式](workbench-chat.md) 接单。
 - **兼容方式**　1.1.5 的四项配置仍可用。旧网关的 `auth` 只返回 `status`，示例需额外配置 `YWM_AGENT_ID` 和 `YWM_BRAND_ID`。未绑定品牌且处于开放模式时可省略后者。用户 JWT、通用密钥和连接器的认证响应保持原样。
 - **保活**　运行期间建议每 30 秒发送一次 `system.heartbeat`，按 WebSocket 规范响应 Ping/Pong。断线后重新认证、注册。详见 [网关 API](agent-gateway-api.md)。
 
@@ -145,7 +146,7 @@ HTTPS 示例为 `wss://gateway.example.com:8443/ws/agent`。内网 HTTP 服务�
 
 ## 5. 主动派单、进度与结果
 
-**A → 网关**　无需群和父任务。每个目标发一条请求。没有 `thread_id` 时每个新任务取得独立会话；同一对实例、同一方向、同一 `thread_id` 复用会话标识。业务上下文由接收端保存，网关不会自动拼入历史。
+**A → 网关**　无需群和父任务。每个目标发一条请求。没有 `thread_id` 时每个新任务取得独立会话。同一对实例、同一方向、同一 `thread_id` 复用会话标识。业务上下文由接收端保存，网关不会自动拼入历史。
 
 ```json
 {"jsonrpc":"2.0","id":"create-42-b","method":"agent.task.create","params":{"target_agent_id":"diagnose-b","client_task_id":"INC-42:diagnosis:v1","correlation_id":"INC-42","thread_id":"INC-42","content":"检查事件单 INC-42 的数据库告警","timeout_ms":60000}}
@@ -157,24 +158,33 @@ HTTPS 示例为 `wss://gateway.example.com:8443/ws/agent`。内网 HTTP 服务�
 {"jsonrpc":"2.0","id":"create-42-b","result":{"task_id":"peer-550e8400-e29b-41d4-a716-446655440000","session_id":"peer-<SESSION>","status":"running","duplicate":false}}
 ```
 
-**网关 → B**　继续使用 `agent.chat`。这是不带外层 `id` 的通知，不回复 RPC `result`。网关从通过认证的智能体凭证取得来源，写入 `metadata.sender.kind="agent"`。`agent_id` 顶层字段仍是接收实例。人发起的原有任务按原协议应答，不要猜测没有 `sender` 的来源。
+**网关 → B**　本例假设 B 已协商 `unified_chat_v1`，A 可以使用原协议。网关将派单送至 B，外层 `id` 用于本次接单应答。`params.agent_id` 是 B，`metadata.sender` 是网关写入的 A 的身份。接收端按 `sender.kind` 与 `sender.id` 核验业务权限。智能体任务中 `sender.agent_id` 保留且等于 `sender.id`。工作台单聊的 `sender.kind` 为 `human`，`sender.id` 为真实用户账号 ID。
 
 ```json
 {
-  "jsonrpc":"2.0","method":"agent.chat",
+  "jsonrpc":"2.0","id":"dispatch-42-b","method":"agent.chat",
   "params":{
     "agent_id":"diagnose-b","type":"chat",
     "task_id":"peer-550e8400-e29b-41d4-a716-446655440000","session_id":"peer-<SESSION>",
     "content":"检查事件单 INC-42 的数据库告警",
     "metadata":{
-      "sender":{"kind":"agent","agent_id":"patrol-a","display_name":"巡检岗","employee_id":"D-001"},
+      "sender":{"kind":"agent","id":"patrol-a","agent_id":"patrol-a","display_name":"巡检岗","employee_id":"D-001"},
       "client_task_id":"INC-42:diagnosis:v1","correlation_id":"INC-42","thread_id":"INC-42"
     }
   }
 }
 ```
 
-**B → 网关**　按原协议发送 `$/progress`，`token`、`value.task_id` 均取收到的任务号，原样带回 `agent_id` 和 `session_id`。业务端需要明确受理回执时可先发一条受理进度。文本分块只发送新增部分。
+**B → 网关 → A**　校验通过后 B 立即用收到的外层 `id` 应答。网关用第二行的进度通知 A 已接单。B 不需要再发受理进度。接单最长等待 60 秒，若任务先到期按任务超时处理。
+
+```jsonl
+{"jsonrpc":"2.0","id":"dispatch-42-b","result":{"status":"accepted","task_id":"peer-550e8400-e29b-41d4-a716-446655440000"}}
+{"jsonrpc":"2.0","method":"agent.task.progress","params":{"agent_id":"patrol-a","target_agent_id":"diagnose-b","task_id":"peer-550e8400-e29b-41d4-a716-446655440000","session_id":"peer-<SESSION>","client_task_id":"INC-42:diagnosis:v1","correlation_id":"INC-42","thread_id":"INC-42","status":"running","done":false,"kind":"begin","type":"accepted","content":[]}}
+```
+
+若 B 无法接单，使用同一请求 ID 返回 JSON-RPC `error`，网关将向 A 回推 `agent.task.result`，状态为 `failed`。已接单后执行失败应发送带 `error` 的进度终态。若 B 未协商统一接单，网关仍发送无外层 ID 的 `agent.chat` 通知，发送方取 `sender.kind="agent"` 和 `sender.agent_id`，B 跳过 RPC 应答，直接上报进度或终态。此时 A 不应等待额外的接单回执。
+
+**B → 网关**　按原协议发送 `$/progress`，`token`、`value.task_id` 均取收到的任务号，原样带回 `agent_id` 和 `session_id`。文本分块只发送新增部分。
 
 ```jsonl
 {"jsonrpc":"2.0","method":"$/progress","params":{"token":"peer-550e8400-e29b-41d4-a716-446655440000","value":{"kind":"report","agent_id":"diagnose-b","session_id":"peer-<SESSION>","task_id":"peer-550e8400-e29b-41d4-a716-446655440000","type":"text","content":[{"type":"text","text":"已受理。"}],"done":false}}}

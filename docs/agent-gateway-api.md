@@ -1,6 +1,6 @@
 # YwMatrix 网关直连接口
 
-**1.1.6 的原生直连只需 `YWM_GATEWAY` 和 `YWM_DEVICE_KEY`。** 主动调用其他 Agent 时，请先阅读 [数字员工自主通信](native-employee.md)。已批准的直连实例使用智能体凭证，在同一条连接上接收和发起任务。设备凭证、通用密钥（兼容）和用户 JWT 均不授予原生智能体通信权限。
+**1.1.8 的原生直连只需 `YWM_GATEWAY` 和 `YWM_DEVICE_KEY`。** 主动调用其他 Agent 时，请先阅读 [数字员工自主通信](native-employee.md)。已批准的直连实例使用智能体凭证，在同一条连接上接收和发起任务。设备凭证、通用密钥（兼容）和用户 JWT 均不授予原生智能体通信权限。
 
 本文供实现网关 WebSocket 客户端的开发者使用。接入程序主动连接 YwMatrix，接收用户发来的请求，在自己的业务系统中执行，再把进度、确认请求和结果送回网关。
 
@@ -55,7 +55,7 @@
 | `key` | string，二选一 | 以 `amk_` 开头的密钥明文。直连传智能体凭证，配对后的 Connector 传设备凭证。旧接入可传通用密钥 |
 | `token` | string，二选一 | 有效用户 JWT。关联账号必须存在且启用 |
 
-以下为 1.1.6 智能体凭证的认证示例。第 1 行由直连程序发送，第 2 行由网关返回。`<DEVICE_KEY>` 替换为程序从 `YWM_DEVICE_KEY` 读取的凭证明文。
+以下为智能体凭证的认证示例。第 1 行由直连程序发送，第 2 行由网关返回。`<DEVICE_KEY>` 替换为程序从 `YWM_DEVICE_KEY` 读取的凭证明文。
 
 ```jsonl
 {"jsonrpc":"2.0","id":"auth-1","method":"auth","params":{"key":"<DEVICE_KEY>"}}
@@ -71,29 +71,30 @@
 | `capabilities` | Capability[]，能力列表，可以为空 |
 | `approval_status` | string，`approved` 表示已批准，`pending` 表示等待审批 |
 
-**兼容范围**　只有 1.1.6 智能体凭证的首帧认证增加了上述实例字段。用户 JWT、通用密钥和 AgentClient 配对取得的设备凭证仍返回 `{"status":"ok"}`。1.1.5 网关也只返回 `status`，直连程序仍需按原方式另配 `YWM_AGENT_ID` 和 `YWM_BRAND_ID`，开放模式下无品牌可省略后者。
+**兼容范围**　从 1.1.6 起，只有智能体凭证的首帧认证增加了上述实例字段。用户 JWT、通用密钥和 AgentClient 配对取得的设备凭证仍返回 `{"status":"ok"}`。1.1.5 网关也只返回 `status`，直连程序仍需按原方式另配 `YWM_AGENT_ID` 和 `YWM_BRAND_ID`，开放模式下无品牌可省略后者。
 
 JWT 认证将 `params` 改为 `{"token":"<USER_JWT>"}`。两种凭据同时出现时网关优先验证 token，接入端只传一种即可。失效或禁用的凭据会收到 `-32004` 并断开。旧客户端可通过查询参数认证，URL 可能进入代理日志，新接入统一使用首帧。配对申请的 `claim_key` 只有获批后才能作为设备凭证用于认证。
 
 ### `system.register`　接入端发起请求
 
-**认证成功后仍须发送注册请求。** 1.1.6 直连示例从 `auth.result` 读取本实例信息后自动发出 `system.register`。Connector 先完成第 7 节报到，收到清单后按实例注册。
+**认证成功后仍须发送注册请求。** 直连示例从 `auth.result` 读取本实例信息后自动发出 `system.register`。Connector 先完成第 7 节报到，收到清单后按实例注册。
 
-**直连品牌选择**　品牌目录非空时，签发智能体凭证前应为新实例选定一个启用的品牌。已有品牌的实例沿用原品牌。1.1.6 的认证响应仅包含本实例的品牌信息。登录用户可在 `/ws/admin` 调用 `brand.list {}` 查看完整目录，包括已停用的品牌。在 `/ws/agent` 上，只有已完成 `connector.hello` 的连接器可查启用品牌。直连实例调用 `brand.list` 会收到 `-32004`。
+**直连品牌选择**　品牌目录非空时，签发智能体凭证前应为新实例选定一个启用的品牌。已有品牌的实例沿用原品牌。认证响应仅包含本实例的品牌信息。登录用户可在 `/ws/admin` 调用 `brand.list {}` 查看完整目录，包括已停用的品牌。在 `/ws/agent` 上，只有已完成 `connector.hello` 的连接器可查启用品牌。直连实例调用 `brand.list` 会收到 `-32004`。
 
 | 参数 | 类型 | 必填条件与行为 |
 | --- | --- | --- |
-| `agent_id?` | string | 1.1.6 智能体凭证可省略，显式传值须与绑定实例完全一致。其他模式必填。直连 ID 限 1 至 128 位字母、数字、点、下划线和短横线 |
-| `capabilities?` | Capability[] | 1.1.6 智能体凭证可省略。其他接入方式按原协议提交，可传空数组。每项含 `type:string`、`name:string`，可带 `description?:string`、`metadata?:object` |
-| `brand_id?` | string | 1.1.6 智能体凭证可省略，网关按绑定关系校验。显式传值须与绑定品牌一致。其他模式在品牌治理开启时必填，托管实例使用清单内的品牌 ID |
+| `agent_id?` | string | 使用智能体凭证时可省略，显式传值须与绑定实例完全一致。其他模式必填。直连 ID 限 1 至 128 位字母、数字、点、下划线和短横线 |
+| `protocol_features?` | string[] | 1.1.8 起，使用智能体凭证的原生直连实例可指定 `["unified_chat_v1"]`。按本次注册结果启用，重连后重新协商 |
+| `capabilities?` | Capability[] | 使用智能体凭证时可省略。其他接入方式按原协议提交，可传空数组。每项含 `type:string`、`name:string`，可带 `description?:string`、`metadata?:object` |
+| `brand_id?` | string | 使用智能体凭证时可省略，网关按绑定关系校验。显式传值须与绑定品牌一致。其他模式在品牌治理开启时必填，托管实例使用清单内的品牌 ID |
 | `name?`、`version?`、`description?` | string | 实例名称、版本和描述。网关优先采用已有实例名及品牌配置 |
 | `platform?` | PlatformInfo | 对象含 `os:string`、`arch:string`、`hostname?:string`。托管实例可沿用连接器上报的平台信息 |
 
-以下示例显式回传认证结果中的两个 ID，兼容已有客户端。1.1.6 智能体凭证也可用空对象 `params:{}` 完成注册，网关仍会核验绑定实例、品牌及审批状态。
+以下示例显式回传认证结果中的两个 ID，并申请统一接单。只有匹配该请求的成功响应中 `result.protocol_features` 数组包含 `unified_chat_v1` 才启用。若该字段缺失或不含此值，保持兼容模式。使用智能体凭证也可用 `params:{}` 按兼容模式注册。品牌的 `capabilities` 和 `system.capabilities_updated` 均不能改变接单协议。
 
 ```jsonl
-{"jsonrpc":"2.0","id":"reg-1","method":"system.register","params":{"agent_id":"duty-01","brand_id":"brand-duty","name":"值班助手","capabilities":[{"type":"chat","name":"排班查询"}],"platform":{"os":"linux","arch":"amd64","hostname":"station-01"}}}
-{"jsonrpc":"2.0","id":"reg-1","result":{"status":"ok","server_time":"2026-01-05T08:00:00.000Z"}}
+{"jsonrpc":"2.0","id":"reg-1","method":"system.register","params":{"agent_id":"duty-01","brand_id":"brand-duty","name":"值班助手","protocol_features":["unified_chat_v1"],"capabilities":[{"type":"chat","name":"排班查询"}],"platform":{"os":"linux","arch":"amd64","hostname":"station-01"}}}
+{"jsonrpc":"2.0","id":"reg-1","result":{"status":"ok","server_time":"2026-01-05T08:00:00.000Z","protocol_features":["unified_chat_v1"]}}
 ```
 
 **注册成功只说明网关接收了实例。** 品牌治理模式下，签发智能体凭证时新建的直连实例默认待审批，开通自动接入的账号可自动获批。对待审批实例，管理员通过管理通道调用 `agent.approve`。网关按品牌覆盖注册能力，审批通过后可接任务。已分配的托管实例通常已批准。注册响应不含审批状态，不能依赖额外的审批成功回包。审批被拒时网关关闭连接。
@@ -123,28 +124,32 @@ JWT 认证将 `params` 改为 `{"token":"<USER_JWT>"}`。两种凭据同时出�
 
 ## 5. 接收任务、返回进度和停止
 
-### `agent.chat`　网关下发请求
+### `agent.chat`　网关下发任务
 
 | 参数 | 类型 | 处理方式 |
 | --- | --- | --- |
 | `task_id` | string | 必填。按此 ID 维护任务状态、取消句柄和待确认项 |
-| `type`、`content` | string | 必填。普通对话为 `type:"chat"`，`content` 是用户正文 |
+| `type`、`content` | string | 必填。普通对话为 `type:"chat"`，`content` 是消息正文 |
 | `agent_id?` | string | 当前网关注入目标实例 ID。Connector 必须按此字段分派并核对托管关系 |
 | `session_id?`、`context_id?` | string | 网关会话和可选业务上下文，存在时随进度回传 |
 | `metadata?` | object | 可含 `history`、`attachments`、`client_message_id`、`workdir`、`command`、`group` 或网关注入的 `sender`，按任务类型提供 |
 
-**数字员工**只接收用户在本人独立会话内发起的聊天请求。网关从登录身份写入 `metadata.sender:{id:string,employee_id:string,display_name:string}`，禁止调用者指定宿主工作目录、命令或外部上下文 ID。Agent 按实例、真实发送人和会话隔离文件与模型上下文。后续确认沿原任务查找对应身份，勿依据用户正文中的姓名、历史文本或附件判断授权。
+**统一接单**　已协商 `unified_chat_v1` 时，工作台 `type:"chat"` 单聊和 `agent.task.create` 自主任务均以带非空字符串 `id` 的请求投递。接收端按网关注入的 `metadata.sender` 授权。真人的 `kind` 为 `human`，`id` 为用户账号 ID。智能体的 `kind` 为 `agent`，`id` 与保留的 `agent_id` 均为发起实例 ID。两者均带 `display_name`，有工号时带 `employee_id`。接收请求的 `id` 由网关分配，不要假设它等于发起方请求的 ID。
 
-下列第 1 行是网关请求，第 2 行是 Agent 的受理应答，第 3、4 行是接入端的增量及终态。第 4 行只发送新增文字。
+**兼容模式**　未协商时，工作台单聊仍为带 ID 的请求。已发布数字员工收到的 `sender` 包含 `id`、`employee_id` 和 `display_name`，未发布的个人实例可能没有 `sender`。智能体自主任务仍为无 ID 通知，按 `sender.kind="agent"` 和 `sender.agent_id` 校验，直接发送进度或终态。详见 [工作台单聊兼容说明](workbench-chat.md)。
+
+对已发布的数字员工，网关禁止工作台调用者指定宿主工作目录、命令或外部上下文 ID。Agent 按接收实例、发送方类型与 ID、会话号隔离文件与模型上下文。后续确认沿原任务查找对应身份，勿依据用户正文中的姓名、历史文本或附件判断授权。
+
+下列第 1 行是统一接单时的工作台单聊请求，第 2 行是 Agent 的受理应答，第 3、4 行是接入端的增量及终态。第 4 行只发送新增文字。
 
 ```jsonl
-{"jsonrpc":"2.0","id":"call-7","method":"agent.chat","params":{"agent_id":"duty-01","task_id":"task-7","session_id":"session-3","type":"chat","content":"查询今天的值班安排","metadata":{"sender":{"id":"u-20","employee_id":"E-0020","display_name":"陈工"}}}}
+{"jsonrpc":"2.0","id":"call-7","method":"agent.chat","params":{"agent_id":"duty-01","task_id":"task-7","session_id":"session-3","type":"chat","content":"查询今天的值班安排","metadata":{"sender":{"kind":"human","id":"u-20","employee_id":"E-0020","display_name":"陈工"}}}}
 {"jsonrpc":"2.0","id":"call-7","result":{"status":"accepted","task_id":"task-7"}}
 {"jsonrpc":"2.0","method":"$/progress","params":{"token":"task-7","value":{"kind":"report","type":"text","agent_id":"duty-01","task_id":"task-7","session_id":"session-3","content":[{"type":"text","text":"今天上午由"}]}}}
 {"jsonrpc":"2.0","method":"$/progress","params":{"token":"task-7","value":{"kind":"end","type":"text","agent_id":"duty-01","task_id":"task-7","session_id":"session-3","content":[{"type":"text","text":"王工值班。"}],"done":true}}}
 ```
 
-接入端确认能处理后尽快应答，默认的网关请求等待时间为 60 秒。若在受理前拒绝，按原请求 ID 回错误，例如下一行。受理后失败则用进度终态，避免同一请求出现两个响应。
+接入端确认能处理后尽快应答，默认的网关请求等待时间为 60 秒。统一接单时，网关在接单前忽略该任务的进度。自主任务若提前到期，按任务超时处理。发起智能体通过 `agent.task.progress` 的 `kind:"begin"`、`type:"accepted"` 确认接收方已接单。若在受理前拒绝，按原请求 ID 回错误，例如下一行。受理后失败则用进度终态，避免同一请求出现两个响应。
 
 ```json
 {"jsonrpc":"2.0","id":"call-8","error":{"code":-32003,"message":"排班服务暂时不可用"}}
@@ -167,7 +172,7 @@ JWT 认证将 `params` 改为 `{"token":"<USER_JWT>"}`。两种凭据同时出�
 | `options?`、`blocks?`、`reason?` | string[]、交互结构、string | 选项、交互块或确认撤销原因 |
 | `done?`、`error?` | boolean、string | 成功以 `done:true` 结束。失败同时附带非空错误文本 |
 
-**终态判断依赖 `done:true` 或非空 `error`。** 只设置 `kind:"end"` 不能结束任务。每项任务只发一个终态，迟到的输出会被忽略。网关将活动任务进度转成用户通道的 `admin.task.progress`，只发给任务发起人。单任务持久化缓冲有 4 MiB 上限，超长输出可能截断。
+**终态请统一设置 `kind:"end"` 和 `done:true`。** 失败时带非空 `error`。工作台单聊只设置 `kind:"end"` 不能结束任务。每项任务只发一个终态，迟到的输出会被忽略。工作台进度通过 `admin.task.progress` 发给发起账号，单任务持久化缓冲上限为 4 MiB。自主派单的进度和结果只发给原发起实例，文本结果上限为 65,536 个字符。
 
 ```json
 {"jsonrpc":"2.0","method":"$/progress","params":{"token":"task-8","value":{"kind":"end","agent_id":"duty-01","task_id":"task-8","type":"text","error":"排班服务连接中断","done":true}}}
@@ -304,7 +309,7 @@ JWT 认证将 `params` 改为 `{"token":"<USER_JWT>"}`。两种凭据同时出�
 
 ## 10. 联调检查
 
-1. 验证首帧认证、注册和心跳，等待批准后再发一条真实业务请求。
+1. 验证首帧认证、注册和心跳。使用智能体凭证时检查本次 `result.protocol_features`，获批后分别验证工作台单聊和智能体派单。
 2. 核对每个请求只应答一次、每项任务只发一次终态。并发发两条请求，检查两个会话和输出互不混用。
 3. 触发一次人工确认，分别测试允许、拒绝、重复答复和中途取消。确认终端上的底层工作确实停止。
 4. 数字员工用两个账号分别发起会话，检查调用者身份、确认卡及历史记录只对各自账号可见。

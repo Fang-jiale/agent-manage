@@ -33,7 +33,7 @@ process.once('SIGINT', () => stop());
 function connect() {
     const ws = current = new WebSocket(gateway);
     const tasks = new Map();
-    let phase = 'auth', heartbeat, registeredAt, me, pendingApproval;
+    let phase = 'auth', heartbeat, registeredAt, me, pendingApproval, unifiedChat = false;
     const handshake = setTimeout(() => ws.close(), 15_000);
     function write(frame) {
         if (!stopped && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ jsonrpc: '2.0', ...frame }));
@@ -70,6 +70,7 @@ function connect() {
             phase = 'register';
             write({ id: 'reg-1', method: 'system.register', params: {
                 agent_id: me, brand_id: brand || undefined, name: auth.name || auth.brand_name || '直连回显示例',
+                protocol_features: ['unified_chat_v1'],
                 capabilities: Array.isArray(auth.capabilities) ? auth.capabilities : [{ type: 'chat', name: '文本回显' }],
                 platform: { os: process.platform, arch: process.arch }
             } });
@@ -77,6 +78,9 @@ function connect() {
         }
         if (phase === 'register' && frame.id === 'reg-1') {
             if (frame.error || frame.result?.status !== 'ok') return stop('注册失败，请核对智能体凭证绑定的实例 ID、品牌 ID 和接入权限。');
+            // 只用本次注册的回显。重连到 1.1.7 时继续兼容旧版请求和通知。
+            const features = frame.result.protocol_features;
+            unifiedChat = Array.isArray(features) && features.includes('unified_chat_v1');
             clearTimeout(handshake);
             phase = 'ready';
             registeredAt = Date.now();
@@ -89,8 +93,8 @@ function connect() {
         if (phase !== 'ready' || !frame.method) return;
         const p = frame.params ?? {};
         const reply = result => { if (frame.id) write({ id: frame.id, result }); };
-        const reject = message => {
-            if (frame.id) write({ id: frame.id, error: { code: -32602, message } });
+        const reject = (message, code = -32602) => {
+            if (frame.id != null && frame.id !== '') write({ id: frame.id, error: { code, message } });
         };
         if (p.agent_id && p.agent_id !== me) return reject('实例不匹配');
         if (typeof p.task_id !== 'string' || !p.task_id) return reject('缺少任务标识');
@@ -107,6 +111,16 @@ function connect() {
             return;
         }
         if (frame.method !== 'agent.chat') return;
+        // 统一单聊要求网关提供身份和请求 ID。群聊仍走原通知协议，只回显文本。
+        const groupNotice = !frame.id && p.metadata?.group?.group_id && !p.metadata.sender && !p.task_id.startsWith('peer-');
+        if (unifiedChat && !groupNotice) {
+            if (typeof frame.id !== 'string' || !frame.id.trim()) return reject('需要有效的请求 ID', -32600);
+            if (p.agent_id !== me || typeof p.session_id !== 'string' || !p.session_id) return reject('请检查实例和会话标识');
+            const sender = p.metadata?.sender;
+            const human = sender?.kind === 'human' && typeof sender.id === 'string' && sender.id.trim() && sender.agent_id == null;
+            const peer = sender?.kind === 'agent' && agentID(sender.id) && sender.id === sender.agent_id && sender.id !== me;
+            if (!human && !peer) return reject('发送方身份不匹配', -32004);
+        }
         if (tasks.has(p.task_id)) return reject('任务正在处理');
         if (p.type !== 'chat' || typeof p.content !== 'string' || p.content.length > 64_000) {
             if (frame.id) reject('仅支持文本对话，最多 64000 个字符');

@@ -8,6 +8,7 @@ import { WebSocketServer } from 'ws';
 
 const key = 'amk_' + randomUUID();
 const body = 'echo-test-' + randomUUID();
+const features = ['unified_chat_v1'];
 
 async function fixture(t, override = {}, script = 'direct-agent') {
     const example = fileURLToPath(new URL(`../examples/${script}.mjs`, import.meta.url));
@@ -55,21 +56,22 @@ async function fixture(t, override = {}, script = 'direct-agent') {
         assert.equal(sockets.at(-1).url, '/ws/agent');
         send({ id: auth.id, result });
     }
-    async function authenticate() {
+    async function authenticate(protocol_features) {
         await authorize({ status: 'ok' });
         const reg = await next(m => m.method === 'system.register');
         assert.equal(reg.params.agent_id, 'direct-sample');
         assert.equal(reg.params.brand_id, 'echo-brand');
         assert.ok(reg.params.capabilities.some(c => c.type === 'chat'));
-        send({ id: reg.id, result: { status: 'ok', server_time: new Date().toISOString() } });
+        send({ id: reg.id, result: { status: 'ok', server_time: new Date().toISOString(), protocol_features } });
     }
     return { next, send, authorize, authenticate, done, sockets, incoming, log: () => log };
 }
 
 test('standalone example authenticates first, registers, echoes plain text, handles cancel and stops on replacement', { timeout: 10_000 }, async t => {
     const { next, send, authenticate, done, sockets, incoming } = await fixture(t);
-    await authenticate();
-    const params = { agent_id: 'direct-sample', task_id: 'task1', session_id: 'sid', type: 'chat', content: body };
+    await authenticate(features);
+    const params = { agent_id: 'direct-sample', task_id: 'task1', session_id: 'sid', type: 'chat', content: body,
+        metadata: { sender: { kind: 'human', id: 'user' } } };
     send({ method: 'agent.chat', id: 'chat1', params });
     assert.deepEqual((await next(m => m.id === 'chat1')).result, { task_id: 'task1', status: 'accepted' });
     const report = await next(m => m.method === '$/progress');
@@ -88,6 +90,8 @@ test('standalone example authenticates first, registers, echoes plain text, hand
     sockets[0].socket.close(1001, 'temporary gateway restart');
     await authenticate();
     assert.equal(sockets.length, 2, 'temporary failures reconnect with a new authentication handshake');
+    send({ id: 'legacy', method: 'agent.chat', params: { ...params, task_id: 'task3', metadata: undefined } });
+    assert.equal((await next(m => m.id === 'legacy')).result.status, 'accepted', 'a new registration resets negotiation');
     assert.ok(!incoming.some(m => m.method === '$/progress' && m.params.value.done));
     sockets[1].socket.close(4002, 'replaced');
     assert.equal((await done)[0], 1);
@@ -116,9 +120,82 @@ const profile = {
     name: body, capabilities: [{ type: 'chat', name: '值班查询' }], approval_status: 'approved'
 };
 
+test('native employee separates workbench acknowledgements, peer identities and cancellation', {timeout: 6000}, async t => {
+    const {authorize, next, send, incoming} = await fixture(t, twoParameters, 'native-employee');
+    await authorize(profile);
+    const reg = await next(m => m.method === 'system.register');
+    send({id: reg.id, result: {status: 'ok'}});
+    const params = {
+        agent_id: profile.agent_id, task_id: 'work1', session_id: 'sess1',
+        type: 'chat', content: body, metadata: { client_message_id: 'message1' }
+    };
+    send({method: 'agent.chat', id: 'req1', params});
+    assert.deepEqual((await next(() => true)).result, {status:'accepted', task_id:'work1'});
+    send({method:'agent.cancel', params:{agent_id:profile.agent_id, task_id:'work1'}});
+    send({method:'agent.chat', id:'req2', params:{...params, task_id:'work2',
+        metadata:{sender:{id:'u1', employee_id:'E1', display_name:'Tester'}}}});
+    assert.deepEqual((await next(m => m.id === 'req2')).result, {status:'accepted', task_id:'work2'});
+    const end = await next(m => m.params?.value?.done);
+    assert.equal(end.params.token, 'work2');
+    assert.equal(end.params.value.session_id, params.session_id);
+    assert.match(end.params.value.content[0].text, /已收到工作台消息/);
+    send({method:'agent.chat', id:'req3', params:{...params, task_id:'work3',
+        metadata:{sender:{kind:'agent',agent_id:'other'}}}});
+    assert.equal((await next(m => m.id === 'req3')).error.code, -32004);
+    send({method:'agent.chat', params:{...params, task_id:'peer-'+randomUUID()}});
+    assert.match((await next(m => m.params?.value?.done)).params.value.error, /仅处理/);
+    assert.ok(!incoming.some(m=>m.params?.value?.done || m.method==='agent.task.create'));
+});
+
 // Both examples ship as standalone files. Run each process against a real
 // loopback WebSocket so a missing environment variable cannot be masked by CI.
 for (const script of ['direct-agent', 'native-employee']) {
+    test(script + ' negotiates unified chat and acknowledges each authorized caller before progress', { timeout: 5_000 }, async t => {
+        const { authorize, next, send, incoming } = await fixture(t, { ...twoParameters, YWM_HELPER: 'helper' }, script);
+        await authorize(profile);
+        const reg = await next(() => true);
+        assert.deepEqual(reg.params.protocol_features, features);
+        // The registration result and the first requests can arrive in one WebSocket batch.
+        send({ id: reg.id, result: { status: 'ok', protocol_features: features } });
+        const human = { kind: 'human', id: 'user-1', display_name: '测试用户' };
+        const peer = { kind: 'agent', id: 'other', agent_id: 'other', display_name: '值班' };
+        const chat = (id, task_id, sender, extra = {}) => send({ method: 'agent.chat', id, params: {
+            agent_id: profile.agent_id, type: 'chat', content: body, task_id, session_id: 's-' + task_id,
+            metadata: { sender, correlation_id: 'test' }, ...extra
+        } });
+        // Even a verbatim copy of the helper trigger must stay on the human path.
+        const check = '请确认岗位就绪状态（演示）';
+        chat('req1', 'web1', human, { content: check });
+        chat('req2', 'peer-1', peer);
+        for (const [id, task_id, expected] of [
+            ['req1', 'web1', script === 'direct-agent' ? check : profile.agent_id + ' 已收到工作台消息。'],
+            ['req2', 'peer-1', script === 'direct-agent' ? body : profile.agent_id + ' 已就绪']
+        ]) {
+            const related = frame => frame.id === id || frame.params?.token === task_id;
+            const ack = await next(related);
+            assert.deepEqual(ack, { jsonrpc: '2.0', id, result: { status: 'accepted', task_id } });
+            assert.equal((await next(related)).params.value.kind, 'report');
+            const end = await next(related);
+            assert.equal(end.method, '$/progress');
+            assert.equal(end.params.value.task_id, task_id);
+            assert.equal(end.params.value.session_id, 's-' + task_id);
+            assert.equal(end.params.value.done, true);
+            assert.equal(end.params.value.content[0].text, expected);
+        }
+
+        // Once negotiated, do not fall back to the legacy sender rules on a malformed frame.
+        for (const sender of [undefined, { id: 'user-1' }, { ...human, agent_id: 'other' },
+                { ...peer, id: 'wrong' }, { ...peer, agent_id: undefined }, { kind: 'unknown', id: 'unknown' }]) {
+            const id = randomUUID();
+            chat(id, randomUUID(), sender);
+            assert.equal((await next(m => m.id === id)).error.code, -32004);
+        }
+        chat(undefined, 'peer-no-id', peer);
+        chat('bad-target', 'bad-target', human, { agent_id: undefined });
+        assert.equal((await next(m => m.id === 'bad-target')).error.code, -32602);
+        assert.ok(incoming.every(m => m.method === 'system.status'), 'no duplicate replies, extra progress or helper calls');
+    });
+
     test(script + ' registers from auth with gateway + key only and uses the resolved ID for progress', { timeout: 5_000 }, async t => {
         const { authorize, next, send } = await fixture(t, twoParameters, script);
         await authorize({ ...profile, extra: 'do not echo' });
@@ -126,6 +203,7 @@ for (const script of ['direct-agent', 'native-employee']) {
         assert.equal(reg.method, 'system.register');
         assert.deepEqual(reg.params, {
             agent_id: profile.agent_id, brand_id: profile.brand_id, name: profile.name,
+            protocol_features: features,
             capabilities: profile.capabilities, platform: { os: process.platform, arch: process.arch }
         });
         send({ id: reg.id, result: { status: 'ok' } });
@@ -192,6 +270,26 @@ test('native employee uses its resolved identity to prevent self-delegation', { 
         assert.match(log(), /不能指向当前实例/);
         assert.deepEqual(incoming, []);
     }
+});
+
+test('native caller handles acceptance and execution failure notifications before the gateway ticket', { timeout: 5_000 }, async t => {
+    const { authorize, next, send, done, log } = await fixture(t, { ...twoParameters, YWM_TARGETS: 'other' }, 'native-employee');
+    await authorize(profile);
+    const answer = async (method, result) => send({ id: (await next(m => m.method === method)).id, result });
+    await answer('system.register', { status: 'ok' }); // Sender need not opt in to receive the progress event.
+    await answer('agent.directory.list', { entries: [{ agent_id: 'other', online: true }] });
+    await answer('agent.message.send', { duplicate: false });
+    const request = await next(m => m.method === 'agent.task.create');
+    const ids = { agent_id: profile.agent_id, target_agent_id: 'other', client_task_id: request.params.client_task_id,
+        task_id: 'peer-' + randomUUID(), session_id: randomUUID() };
+    const accepted = { method: 'agent.task.progress', params: { ...ids, kind: 'begin', type: 'accepted', status: 'running', done: false } };
+    send(accepted);
+    send(accepted);
+    send({ method: 'agent.task.result', params: { ...ids, status: 'failed', done: true, error: body + key } });
+    send({ id: request.id, result: { task_id: ids.task_id, session_id: ids.session_id, status: 'running', duplicate: false } });
+    assert.equal((await done)[0], 1);
+    assert.equal(log().match(/已接单/g)?.length, 1);
+    assert.match(log(), /拒绝接单或任务执行失败/);
 });
 
 test('pending native employee registers but does not dispatch configured targets', { timeout: 5_000 }, async t => {

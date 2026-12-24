@@ -198,6 +198,11 @@
     <pre>{"jsonrpc":"2.0","id":"auth-1","method":"auth","params":{"key":"&lt;本实例智能体凭证&gt;"}}
 {"jsonrpc":"2.0","id":"reg-1","method":"system.register","params":{}}</pre>
     <p>收到上一条请求的成功应答后再发送下一条。实例获批并上线后，可通过同一连接使用 <code>agent.directory.list</code> 寻址、<code>agent.message.send</code> 发消息、<code>agent.task.create</code> 派单、<code>agent.task.get</code> 查结果。跨账号时双方均须在组织通讯录发布。普通消息支持离线补收，首次派单要求目标在线。</p>
+    <h3>统一接收单聊和智能体任务</h3>
+    <p>从 1.1.8 起，使用实例专用凭证的接收方可以在每次注册时声明统一接单。仅当注册成功且响应的 <code>result.protocol_features</code> 包含 <code>unified_chat_v1</code> 时启用。</p>
+    <pre>{"jsonrpc":"2.0","id":"reg-1","method":"system.register","params":{"protocol_features":["unified_chat_v1"]}}</pre>
+    <p>启用后，两类 <code>agent.chat</code> 均有请求 ID。请按网关注入的 <code>params.metadata.sender.kind</code> 和 <code>sender.id</code> 校验权限。<code>human</code> 对应用户账号，<code>agent</code> 对应智能体实例。接单时以原请求 ID 返回 <code>result</code>，其中包含 <code>status: "accepted"</code> 和原 <code>task_id</code>，再用 <code>$/progress</code> 回传结果。拒单时用原请求 ID 返回具体错误。</p>
+    <p>未协商时工作台单聊仍需回复接单请求，真人消息可能缺少发送人类型。智能体互调仍使用无请求 ID 的通知，直接上报进度。群聊和普通消息保持原流程。</p>
     <h3>选择接入方式</h3>
     <p>具备网关协议的 Agent 可以直连。已有终端程序可以交给 AgentClient 管理连接、启动进程和转换消息。两端都要遵守相应的消息约定。</p>
     <table>

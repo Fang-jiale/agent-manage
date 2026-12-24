@@ -55,7 +55,7 @@ YwMatrix 让用户从手机或电脑浏览器远程调用已有 Agent。网关�
 
 ### 运行最小示例
 
-使用 Node.js 24 运行 [direct-agent.mjs](../examples/direct-agent.mjs)，无需 npm 包。示例只回显文本。1.1.6 的示例程序搭配同版网关，只需网关地址和智能体凭证。
+使用 Node.js 24 运行 [direct-agent.mjs](../examples/direct-agent.mjs)，无需 npm 包。示例只回显文本。新版示例搭配 1.1.6 及以上网关只需网关地址和智能体凭证。
 
 1. 登录 `/admin#keys`，打开「接入凭证 → 智能体凭证」，选择「新建直连实例」或本人已有的直连实例。
 2. 填写「凭证备注名」。新建时填写「新实例 ID」并选择已启用的品牌，已有实例沿用原品牌。品牌目录为空时可以不选。
@@ -87,15 +87,18 @@ unset YWM_DEVICE_KEY
 ```jsonl
 {"jsonrpc":"2.0","id":"auth-1","method":"auth","params":{"key":"amk_REPLACE_ME"}}
 {"jsonrpc":"2.0","id":"auth-1","result":{"status":"ok","agent_id":"office-echo-01","brand_id":"office","brand_name":"办公助手","name":"文本回显","capabilities":[{"type":"chat","name":"文本回显"}],"approval_status":"approved"}}
-{"jsonrpc":"2.0","id":"reg-1","method":"system.register","params":{"agent_id":"office-echo-01","name":"文本回显","brand_id":"office","capabilities":[{"type":"chat","name":"文本回显"}],"platform":{"os":"linux","arch":"amd64"}}}
+{"jsonrpc":"2.0","id":"reg-1","method":"system.register","params":{"agent_id":"office-echo-01","name":"文本回显","brand_id":"office","protocol_features":["unified_chat_v1"],"capabilities":[{"type":"chat","name":"文本回显"}],"platform":{"os":"linux","arch":"amd64"}}}
+{"jsonrpc":"2.0","id":"reg-1","result":{"status":"ok","server_time":"2026-01-05T08:00:00.000Z","protocol_features":["unified_chat_v1"]}}
 ```
 
-1.1.6 的示例从 `auth.result` 读取本实例的 ID、品牌、名称和能力，再自动发送注册请求。未绑定品牌时 `brand_id` 和 `brand_name` 为 `null`。使用智能体凭证时，注册报文也可省略 `agent_id` 和 `brand_id`，显式传错会被拒绝。治理模式下网关采用品牌能力。`approval_status` 为 `pending` 时需等审批通过，`approved` 表示已获批。直连实例只能获取自身品牌信息，无法调用 `brand.list`。
+示例从 `auth.result` 读取本实例的 ID、品牌、名称和能力，再自动发送注册请求。未绑定品牌时 `brand_id` 和 `brand_name` 为 `null`。使用智能体凭证时，注册报文也可省略 `agent_id` 和 `brand_id`，显式传错会被拒绝。治理模式下网关采用品牌能力。`approval_status` 为 `pending` 时需等审批通过，`approved` 表示已获批。直连实例只能获取自身品牌信息，无法调用 `brand.list`。
 
-2. **接受任务并反馈。** 下面依次是网关下发、Agent 确认接收、Agent 两次上报。应答使用原请求 `id`，进度的 `token` 与 `value.task_id` 都使用原任务 ID。按原值回传 `agent_id`、`session_id` 和存在时的 `context_id`。
+**统一接单**　从 1.1.8 起，每次注册成功后检查 `result.protocol_features`。若数组包含 `unified_chat_v1`，工作台单聊和智能体自主任务均有非空请求 ID。校验 `sender.kind` 为 `human` 或 `agent`，再按 `sender.id` 核验各自权限。未获确认时继续按 [兼容模式](workbench-chat.md) 处理。
+
+2. **接受任务并反馈。** 下例为协商成功的工作台单聊，依次是网关下发、Agent 确认接收、Agent 两次上报。应答使用原请求 `id`，进度的 `token` 与 `value.task_id` 都使用原任务 ID。按原值回传 `agent_id`、`session_id` 和存在时的 `context_id`。
 
 ```jsonl
-{"jsonrpc":"2.0","id":"r1","method":"agent.chat","params":{"agent_id":"office-echo-01","task_id":"t1","session_id":"s1","type":"chat","content":"你好"}}
+{"jsonrpc":"2.0","id":"r1","method":"agent.chat","params":{"agent_id":"office-echo-01","task_id":"t1","session_id":"s1","type":"chat","content":"你好","metadata":{"sender":{"kind":"human","id":"u7","employee_id":"U-007","display_name":"示例用户"}}}}
 {"jsonrpc":"2.0","id":"r1","result":{"status":"accepted","task_id":"t1"}}
 {"jsonrpc":"2.0","method":"$/progress","params":{"token":"t1","value":{"kind":"report","agent_id":"office-echo-01","task_id":"t1","session_id":"s1","type":"text","content":[{"type":"text","text":"收到："}],"done":false}}}
 {"jsonrpc":"2.0","method":"$/progress","params":{"token":"t1","value":{"kind":"end","agent_id":"office-echo-01","task_id":"t1","session_id":"s1","type":"text","content":[{"type":"text","text":"你好"}],"done":true}}}
@@ -168,7 +171,7 @@ data: {"jsonrpc":"2.0","method":"stream.chunk","params":{"task_id":"t1","session
 
 **当前没有独立的服务器设备标识。** 候选列表按账号归属和审批状态筛选，可能包含管理员自己的终端实例。发布前请确认它是组织专用实例，且只开放对应岗位需要的数据和工具。
 
-数字员工以用户各自的会话接收对话。网关在请求的 `metadata.sender` 中写入真实的 `id`、`employee_id`、`display_name`。接入端按 **实例 ID、发送人 ID 和会话 ID** 隔离模型上下文、文件及工具状态。后续确认按原任务和交互 ID 查找对应上下文。不要把显示名、客户端提供的历史文本或能力标签当作授权依据。工具权限、数据访问范围和需要人工确认的操作由接入方落实。
+数字员工以用户各自的会话接收对话。网关在请求的 `metadata.sender` 中写入真实的 `id`、`employee_id`、`display_name`。接入端按 **实例 ID、发送方类型与 ID、会话 ID** 隔离模型上下文、文件及工具状态。后续确认按原任务和交互 ID 查找对应上下文。不要把显示名、客户端提供的历史文本或能力标签当作授权依据。工具权限、数据访问范围和需要人工确认的操作由接入方落实。
 
 ## 5. 上线前验收
 
