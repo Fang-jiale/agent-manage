@@ -1,5 +1,9 @@
 # 本地 Agent 接口标准
 
+本文保留扩展协议与历史兼容约定。新接入请先阅读 [本地传输接口](agent-local-transports.md) 和 [功能接口与数据结构](agent-feature-api.md)，两者按现有适配器列出每种传输实际支持的方法、字段、返回值与联调步骤。直连网关另见 [网关 API](agent-gateway-api.md)。
+
+设备配对获批后，AgentClient 使用绑定连接器的**设备凭证**连接网关。本地 Agent 无需读取该凭证。若程序自行直连网关，请在控制台「接入凭证」（`/admin#keys`）中为该实例签发**智能体凭证**。
+
 ## 1. 设计目标
 
 本标准定义 **AgentClient** 与 **本地 Agent** 之间的通信规范。设计时参考以下业界成熟方案：
@@ -16,7 +20,7 @@
 
 设计原则：
 
-- **传输无关**：同一语义可映射到 HTTP+SSE、stdio JSONL、WebSocket、Unix Socket
+- **传输无关**：当前内置 HTTP+SSE、stdio JSONL 和 WebSocket 三种适配器
 - **语言无关**：基于 JSON，不依赖特定语言特性
 - **能力协商**：Agent 主动声明自己的能力、Schema、权限
 - **流式原生**：任务执行结果以流式 chunk 返回
@@ -35,7 +39,7 @@
 - AgentClient 在用户点停止 / task 超时时会 `POST /tasks/:id/cancel`；Agent 应早停当前任务并兜底发完 `confirm_cancelled`（若有挂起确认）+ `done:true` chunk（reason: `task_cancelled`）。未实现的旧 Agent 不影响取消——SSE 流会被 client 主动断开，仅终止态 chunk 丢失
 - 可选 `GET /health` 健康检查
 
-对于持久连接（如 WebSocket 或长连接 SSE），连接建立后需先进行 `lifecycle.initialize` 能力协商；单次 HTTP 调用场景可通过 `GET /capabilities` 完成静态发现。
+stdio 与本地 WebSocket 先进行 `lifecycle.initialize` 能力协商。HTTP 只使用 `GET /capabilities` 发现能力。交互回复另发 `POST /tasks`，后续分块仍写回原任务的 SSE 流。
 
 > 注意：本协议不暴露可被外部调用的工具接口。本地 Agent 自行决定何时调用工具、何时请求用户确认；这些决策结果通过 `stream.chunk` 的各种 `type` 输出给页面展示。
 
@@ -74,7 +78,7 @@
 
 ## 3. 消息信封
 
-所有消息为 JSON，**必须**采用 JSON-RPC 2.0 基本结构。连接建立后，AgentClient 必须先发送 `lifecycle.initialize` 进行能力协商；协商完成后本地 Agent 再发送 `lifecycle.register` 完成注册（与 MCP 的 `initialize` → `notifications/initialized` → 正常运行流程对齐）。
+stdio 和 WebSocket 消息采用 JSON-RPC 2.0 结构，HTTP 的请求体直接使用参数对象，SSE 事件内发送 JSON-RPC 通知。stdio 和 WebSocket 建立连接后，AgentClient 先发送 `lifecycle.initialize` 进行能力协商；协商完成后本地 Agent 再发送 `lifecycle.register` 完成注册（与 MCP 的 `initialize` → `notifications/initialized` → 正常运行流程对齐）。
 
 - 请求/响应必须携带 `id`；通知（不需要响应）的 `id` 为 `null` 或省略。
 - 双方只能使用对方在 `capabilities` 中声明过的能力。
@@ -86,7 +90,7 @@
   "jsonrpc": "2.0",
   "id": "req-uuid-or-null",
   "method": "task.create",
-  "params": { ... }
+  "params": {"task_id":"task-001","session_id":"session-001","type":"chat","content":"查询日班"}
 }
 ```
 
@@ -96,7 +100,7 @@
 {
   "jsonrpc": "2.0",
   "id": "req-uuid",
-  "result": { ... }
+  "result": {"task_id":"task-001","status":"accepted"}
 }
 ```
 
@@ -226,18 +230,24 @@
 
 ### 5.3 心跳 (lifecycle.ping)
 
+此方法为扩展约定。当前 AgentClient 自行向网关发送 `system.heartbeat`，本地 Agent 不应依赖周期性的 `lifecycle.ping`。
+
 AgentClient 可定期向 Agent 发送心跳，Agent 应答。
 
+**AgentClient → Agent**
+
 ```json
-// AgentClient → Agent
 {
   "jsonrpc": "2.0",
   "id": "ping-1",
   "method": "lifecycle.ping",
   "params": { "timestamp": "2026-07-08T12:00:00Z" }
 }
+```
 
-// Agent → AgentClient
+**Agent → AgentClient**
+
+```json
 {
   "jsonrpc": "2.0",
   "id": "ping-1",
@@ -271,27 +281,29 @@ Agent 在运行中能力发生变化时主动通知。等价于 MCP 的 `notific
 
 **两级作用域**：`params.session_id` 为可选字段，区分全局与会话两层快照——
 
+**Agent 全局能力全量快照（不带 session_id）**
+
 ```json
-// Agent 全局能力全量快照（不带 session_id）
 {
   "jsonrpc": "2.0",
   "id": null,
   "method": "lifecycle.capabilities_updated",
   "params": {
-    "capabilities": [ ... ]
+    "capabilities": [{"type":"command","name":"shift"}]
   }
 }
 ```
 
+**指定 session/workdir 的命令与技能全量快照（带 session_id）**
+
 ```json
-// 指定 session/workdir 的命令与技能全量快照（带 session_id）
 {
   "jsonrpc": "2.0",
   "id": null,
   "method": "lifecycle.capabilities_updated",
   "params": {
     "session_id": "session-001",
-    "capabilities": [ ... ]
+    "capabilities": [{"type":"command","name":"shift"}]
   }
 }
 ```
@@ -301,7 +313,7 @@ Agent 在运行中能力发生变化时主动通知。等价于 MCP 的 `notific
 - **全量替换仅作用于本次消息对应的层级**：不带 `session_id` 替换 Agent 全局快照，带 `session_id` 替换该会话层快照；会话层更新不覆盖全局快照。
 - 页面展示时合并两层：同 `type/name` 的能力由会话层优先。
 - **会话关闭时 Client 清理该会话的快照**；缓存键分别为 `agent_id`（全局）与 `(agent_id, session_id)`（会话）。
-- 不带 `session_id` 的全局更新经网关 `system.capabilities_updated` → `admin.agentList` 广播；带 `session_id` 的会话级更新由网关以 `system.capabilities_updated`（含 `session_id`）推送给页面，不改变 Agent 全局能力。
+- 不带 `session_id` 的全局更新经网关 `system.capabilities_updated` → `admin.agentList` 广播；带 `session_id` 的私人会话级更新仅发给对应属主。已发布的数字员工不向工作台推送此类快照。私人会话由网关以 `system.capabilities_updated`（含 `session_id`）推送给页面，不改变 Agent 全局能力。
 - capabilities 为全量替换语义：未变化不要推（全局层每次推送触发一次 agent 列表广播）。
 
 **分阶段发现（推荐）**：`lifecycle.register` 先上报稳定的全局能力；session 建立、对应子进程 initialize 完成后，再以带 `session_id` 的更新上报该 workdir 的命令与技能。子进程 ready 前页面显示"正在加载项目技能"。`/model` 等依赖运行时信息的下拉能力同理可延迟：首个子进程 initialize 返回统一模型列表后，以不带 `session_id` 的全局更新补充。
@@ -310,8 +322,9 @@ Agent 在运行中能力发生变化时主动通知。等价于 MCP 的 `notific
 
 ### 6.1 创建任务
 
+**AgentClient → Agent**
+
 ```json
-// AgentClient → Agent
 {
   "jsonrpc": "2.0",
   "id": "req-001",
@@ -322,20 +335,21 @@ Agent 在运行中能力发生变化时主动通知。等价于 MCP 的 `notific
     "context_id": "ctx-conversation-abc",
     "type": "chat",
     "content": "帮我重构 main.go",
-    "history": [
-      { "role": "user", "content": "帮我重构 main.go" }
-    ],
-    "reference_task_ids": [],
-    "requester": "zhangsan",
-    "timestamp": "2026-07-08T12:00:00Z",
-    "timeout": 300,
     "metadata": {
-      "source": "web"
+      "history": [
+        {
+          "role": "user",
+          "content": "请检查 main.go 的结构"
+        }
+      ]
     }
   }
 }
+```
 
-// Agent → AgentClient
+**Agent → AgentClient**
+
+```json
 {
   "jsonrpc": "2.0",
   "id": "req-001",
@@ -365,16 +379,18 @@ Agent 在运行中能力发生变化时主动通知。等价于 MCP 的 `notific
 消息来自群聊时，网关会在 `metadata.group` 注入群上下文（单 Agent 会话没有该字段；AgentClient 原样透传）：
 
 ```json
-"metadata": {
-  "group": {
-    "group_id": "g-xxx",
-    "group_name": "调研群",
-    "manager_agent_id": "leader-1",
-    "members": [
-      {"agent_id": "leader-1", "name": "张三的 MacBook"},
-      {"agent_id": "worker-a", "name": "Mac mini"}
-    ],
-    "mentions": ["leader-1"]
+{
+  "metadata": {
+    "group": {
+      "group_id": "g-xxx",
+      "group_name": "调研群",
+      "manager_agent_id": "leader-1",
+      "members": [
+        {"agent_id": "leader-1", "name": "张三的 MacBook"},
+        {"agent_id": "worker-a", "name": "Mac mini"}
+      ],
+      "mentions": ["leader-1"]
+    }
   }
 }
 ```
@@ -390,8 +406,10 @@ Agent 在运行中能力发生变化时主动通知。等价于 MCP 的 `notific
 会话可绑定一个工作目录（用户在页面上设置，`session.set_workdir`）。绑定后，该会话的每条消息（含群聊 fan-out 与管理者编排的子任务）网关都会在 `metadata.workdir` 注入目录路径：
 
 ```json
-"metadata": {
-  "workdir": "/Users/zhangsan/project/foo"
+{
+  "metadata": {
+    "workdir": "/path/to/project"
+  }
 }
 ```
 
@@ -412,8 +430,9 @@ Agent 在运行中能力发生变化时主动通知。等价于 MCP 的 `notific
 
 对 `confirm_required`，`response` 必须是决策对象：
 
+**AgentClient → Agent**
+
 ```json
-// AgentClient → Agent
 {
   "jsonrpc": "2.0",
   "id": "req-002",
@@ -425,7 +444,8 @@ Agent 在运行中能力发生变化时主动通知。等价于 MCP 的 `notific
     "response": {
       "decision": "allow",
       "message": "已核对，放行"
-    }
+    },
+    "type": "respond"
   }
 }
 ```
@@ -450,8 +470,9 @@ Agent 在运行中能力发生变化时主动通知。等价于 MCP 的 `notific
 
 原 `id` 回传，返回归一后的裁决，便于 AgentClient/前端核对"用户点的被理解成了什么"：
 
+**Agent → AgentClient**
+
 ```json
-// Agent → AgentClient
 {
   "jsonrpc": "2.0",
   "id": "req-002",
@@ -470,8 +491,9 @@ Agent 在运行中能力发生变化时主动通知。等价于 MCP 的 `notific
 
 ### 6.3 取消任务
 
+**AgentClient → Agent**
+
 ```json
-// AgentClient → Agent
 {
   "jsonrpc": "2.0",
   "method": "task.cancel",
@@ -866,7 +888,7 @@ Agent 决定执行敏感操作前，请求用户确认。
     "confirm_id": "c-001",
     "title": "执行危险命令",
     "content": [
-      { "type": "text", "text": "即将执行：rm -rf /tmp/old-builds" }
+      { "type": "text", "text": "是否导出当前排班表？" }
     ],
     "level": "dangerous"
   }

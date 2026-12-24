@@ -38,21 +38,22 @@
 <main class="downloads">
     <header><a class="logo" href="/"><img class="logo-svg" src="/static/logo.svg" alt=""><strong>YwMatrix</strong></a><a href="/">返回工作台</a></header>
     <h1>为你的设备选择客户端</h1>
-    <p class="intro">下载后按引导连接组织。Windows 7 使用专用兼容版，麒麟使用 ARM64 解压版，Linux x64 保留 Web 管理。</p>
+    <p class="intro">选择与系统和处理器匹配的 AgentClient。解压版自带运行时，通过本机浏览器管理。</p>
     <div class="platform-tabs" role="group" aria-label="筛选操作系统">
-        <button data-platform="all" aria-pressed="true">全部平台</button><button data-platform="windows" aria-pressed="false">Windows</button><button data-platform="arm" aria-pressed="false">麒麟 ARM64</button><button data-platform="linux" aria-pressed="false">Linux x64</button>
+        <button data-platform="all" aria-pressed="true">全部平台</button><button data-platform="windows" aria-pressed="false">Windows</button><button data-platform="arm" aria-pressed="false">Linux / 麒麟 ARM64</button><button data-platform="linux" aria-pressed="false">Linux x64</button><button data-platform="mac" aria-pressed="false">macOS</button>
     </div>
     <div id="downloadStatus" role="status">正在读取安装包…</div>
     <button class="btn btn-ghost" id="retryDownloads" hidden>重新加载</button>
     <div id="releases" class="release-grid"></div>
-    <section class="download-help"><h2>下载之后怎么用？</h2><ol><li>Windows 运行 Setup；麒麟解压后运行 start.sh；Linux x64 启动后打开本机 Web 页面。</li><li>填写管理员提供的组织地址与配对码，保留地址中的端口。</li><li>等待管理员批准，再从智能体中心安装并启用智能体。</li></ol></section>
+    <section class="download-help"><h2>下载之后怎么用？</h2><ol><li>完整解压后，Windows 运行 start.bat，Linux 和 macOS 运行 ./start.sh。打开本机 http://127.0.0.1:9321。</li><li>填写管理员提供的组织地址与配对码，保留地址中的端口。</li><li>显示已连接后即可添加智能体。若需要审批，收到申请编号后可以离线，获批后重新启动客户端。</li></ol></section>
 </main>
 <script>
 (() => {
     const status = document.getElementById('downloadStatus'), container = document.getElementById('releases'), retry = document.getElementById('retryDownloads');
     let releases = [], filter = 'all', loadState = 'loading';
     function render() {
-        const visible = releases.filter(item => filter === 'all' || (filter === 'windows' ? item.target.startsWith('win') : filter === 'arm' ? item.target === 'linux-arm64' : item.target === 'linux-x64-web'));
+        const prefixes = { windows: 'win', arm: 'linux-arm64', linux: 'linux-x64', mac: 'mac-' };
+        const visible = releases.filter(item => filter === 'all' || item.target?.startsWith(prefixes[filter]));
         if (loadState === 'ready') status.textContent = visible.length ? '共 ' + visible.length + ' 个安装包 · 请核对系统版本与架构' : releases.length ? '当前筛选下暂无安装包，请选择其他平台。' : '安装包尚未发布，请联系管理员。';
         container.replaceChildren();
         for (const release of visible) {

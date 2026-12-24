@@ -2,15 +2,31 @@
 
 ## 1. 设计目标
 
-本系统用于**统一远程管理运行在员工终端上的各类 Agent**（编码、办公、值班等）。核心诉求：
+YwMatrix 让员工从手机和电脑访问已有的 Agent 能力。接入可选 [Agent 直连或 AgentClient 托管](agent-access.md)。
 
 - 用户通过浏览器即可查看在线 Agent 并与其对话
-- 每个 Agent 属于特定用户，用户只能管理自己的 Agent
+- 个人智能体仅本人可用。管理员可将组织专用实例发布为岗位数字员工，供全员独立对话
 - Agent 运行在员工内网终端，不需要暴露公网端口
 - 支持跨平台终端（Windows、Linux、麒麟桌面）
 - 实时双向通信，支持流式返回
 
 ## 2. 总体架构
+
+### 数字员工自主通信
+
+数字员工的岗位、显示形象和工号来自现有实例和组织档案。为直连实例签发智能体凭证后，已批准的实例可以用同一条 WebSocket 接收和发起调用。网关校验实例身份和通信范围，不为 Agent 创建虚拟用户或用户 JWT。
+
+- 控制台「接入凭证」（`/admin#keys`）按绑定对象区分用途。智能体凭证绑定单个直连实例，设备凭证由 AgentClient 配对获得并绑定连接器。旧版未绑定的密钥标为「通用密钥（兼容）」。内部实例标识与凭证分离，轮换智能体凭证保留原身份，删除实例后重新使用同名 ID 不继承旧记录。
+- 路由层沿用网关和可选的 Redis 注册表。普通消息按实例收件，独立任务用 `agent.chat` 和 `$/progress` 投递及回传。收件箱和回执使用同一个 MySQL 库，独立于真人会话和群编排。
+- 业务层由各岗位 Agent 自行实现定时触发、判断、工具操作、追问和汇总。不同实例之间没有预设的上下级关系。分组授权委派继续使用原协议。
+
+接口与可运行示例见 [数字员工自主通信接入指南](native-employee.md)。
+
+### 用户工作台与终端接入
+
+浏览器使用同一个账号访问通讯录、真人私聊和智能体会话。真人私聊由网关直接保存和通知双方。智能体会话按实例 ID 路由，进度和历史按发起账号隔离。
+
+支持网关协议的 Agent 可主动连接 `/ws/agent` 完成首帧认证、注册和心跳，直接接收任务。下图展示另一种常见部署，由 AgentClient 托管多个已有的终端程序。
 
 ```text
 ┌─────────────────────────────────────────────────────────────────┐
@@ -27,7 +43,7 @@
 │  - 提供静态管理页面                                              │
 └───────────────────────────┬─────────────────────────────────────┘
                             │ WebSocket
-                            │ /ws/agent?agent_id=xxx
+                            │ /ws/agent
         ┌───────────────────┼───────────────────┐
         │                   │                   │
 ┌───────▼──────┐    ┌───────▼──────┐    ┌───────▼──────┐
@@ -62,23 +78,24 @@
 - 维护 Agent 在线列表和能力清单
 - 按用户权限过滤 Agent 列表
 - 根据 `agent_id` 把用户消息路由到对应终端，并校验操作权限
-- 把 Agent 的流式响应转发给所有在线用户页面
+- 把 Agent 的流式响应转发给任务发起账号的在线页面
 - 提供静态管理页面 `static/index.html`
 
 ### 3.2 AgentClient（终端客户端）
 
-AgentClient 是跑在员工终端上的常驻后台程序，本质上是一个**本地 Agent 适配器**。
+AgentClient 是终端上的常驻程序，负责设备接入、进程托管和本地协议适配。一个连接器可以承载多个 Agent 实例。
 
 职责：
 - 主动连接网关（只开 outbound，不监听外部端口）
-- 携带用户 Token 进行认证
+- 配对获批后使用设备凭证认证，按网关下发的实例清单同步本机服务
 - 通过适配器上报本地 Agent 能力列表和所属用户
 - 接收网关转发的用户指令
-- 把指令转发给本地 Agent（HTTP 或 stdio）
+- 把指令转发给本地 Agent（HTTP、stdio 或 WebSocket）
 - 把本地 Agent 的流式响应回传给网关
 - 维持心跳，断线自动重连
 
 AgentClient 内置适配器：
+- **WSAdapter** 连接本地 WebSocket 服务，每帧承载一条 JSON-RPC 消息
 - **HTTPAdapter**：与本地 Agent 通过 HTTP + SSE 通信
 - **StdioAdapter**：把本地 Agent 作为子进程启动，通过 stdin/stdout JSON lines 通信
 
@@ -101,7 +118,9 @@ AgentClient 的适配器层把不同形态的本地 Agent 统一成同一套网�
 | 链路 | 协议 | 方向 | 用途 |
 |------|------|------|------|
 | 浏览器 ↔ 网关 | WebSocket | 双向 | 用户发指令、接收流式结果 |
+| 网关 ↔ 直连 Agent | WebSocket | 双向 | 认证、注册、心跳、任务与进度 |
 | 网关 ↔ AgentClient | WebSocket | 双向 | 指令下发、结果上传 |
+| AgentClient ↔ 本地 Agent | stdio 或 WebSocket | 双向 | 生命周期协商、任务与分块 |
 | AgentClient ↔ 本地 Agent | HTTP + SSE | 请求/流式响应 | 调用本地能力 |
 
 ### 4.2 为什么用 WebSocket
@@ -123,21 +142,22 @@ AgentClient 的适配器层把不同形态的本地 Agent 统一成同一套网�
 
 不同本地 Agent 形态各异：有的是 HTTP 服务，有的是命令行程序，有的甚至有自己的 GUI。让 AgentClient 承担适配器角色：
 
-- **本地 Agent 零侵入**：已有产品不需要改网络代码
+- 本地程序须实现对应接口。已有厂商 API 可在外部增加适配程序，由它转换参数、流式结果和取消操作
 - **统一远程协议**：网关和页面只认一种消息格式
 - **灵活扩展**：新增一种本地 Agent，只需新增一个适配器
 - **安全隔离**：AgentClient 可以做本地确认、命令白名单，网关不直接访问 Agent
 
 ### 4.5 本地 Agent 通信方式
 
-AgentClient 目前支持两种本地通信方式：
+连接器模式支持三种本地通信方式。
 
 | 方式 | 适用场景 | 优点 | 缺点 |
 |------|---------|------|------|
 | HTTP + SSE | 本地 Agent 是 HTTP 服务 | 跨平台、语言无关、调试方便 | 多一个本地端口 |
-| stdin/stdout JSON lines | 本地 Agent 是命令行程序 | 无需端口、启动即连 | 一次只能处理一个请求 |
+| stdin/stdout JSON lines | 本地 Agent 是命令行程序 | 无需端口、启动即连 | 日志须写到标准错误 |
+| WebSocket | 已有本地 WS 服务 | 双向消息 | 必须实现本地初始化和任务协议 |
 
-选择哪种方式由本地 Agent 的形态决定，AgentClient 通过 `-adapter` 参数指定。
+连接器按品牌的 `conn_type` 选择适配器。旧版单实例 CLI 的 `-adapter` 仅接受 `http` 和 `stdio`。
 
 ## 5. 消息协议
 
@@ -145,7 +165,7 @@ AgentClient 目前支持两种本地通信方式：
 
 ### 5.1 Agent 注册
 
-AgentClient 连接网关后，立即发送注册消息：
+1.1.6 的直连 Agent 只需网关地址和智能体凭证。网关在 `auth.result` 中提供当前实例的 ID、品牌、名称、能力和审批状态。程序仍需发送 `system.register`，可以省略已绑定的实例 ID 和品牌 ID。连接器模式先发送 `connector.hello`，收到 `connector.sync` 后逐一注册实例。
 
 ```json
 {
@@ -161,7 +181,7 @@ AgentClient 连接网关后，立即发送注册消息：
 }
 ```
 
-网关收到后更新 Agent 列表，并广播给用户页面：
+网关收到后更新 Agent 列表，并按可见范围推送给用户页面：
 
 ```json
 {
@@ -196,14 +216,14 @@ AgentClient 连接网关后，立即发送注册消息：
 
 ### 5.3 Agent 流式响应
 
-AgentClient 把本地 Agent 的流式输出转换为 `$/progress` 通知，逐条转发：
+AgentClient 把本地 Agent 的流式输出转换为 `$/progress` 通知，每行对应一帧。
 
-```json
-{"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "task-001", "value": {"agent_id": "demo-mac", "session_id": "session-001", "content": [{"type": "text", "text": "收到指令"}], "done": false}}}
-{"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "task-001", "value": {"agent_id": "demo-mac", "session_id": "session-001", "content": [{"type": "text", "text": "！"}], "done": true}}}
+```jsonl
+{"jsonrpc":"2.0","method":"$/progress","params":{"token":"task-001","value":{"kind":"report","type":"text","agent_id":"demo-mac","task_id":"task-001","session_id":"session-001","content":[{"type":"text","text":"收到指令"}],"done":false}}}
+{"jsonrpc":"2.0","method":"$/progress","params":{"token":"task-001","value":{"kind":"end","type":"text","agent_id":"demo-mac","task_id":"task-001","session_id":"session-001","content":[{"type":"text","text":"！"}],"done":true}}}
 ```
 
-`session_id` 用于把响应和请求对应起来。
+`params.token` 和 `value.task_id` 填同一任务 ID，`session_id` 标识所属会话。
 
 ### 5.4 本地 Agent HTTP 接口
 
@@ -254,7 +274,7 @@ data: {"jsonrpc": "2.0", "method": "stream.chunk", "params": {"task_id": "task-0
 7. AgentClient 把每个 SSE chunk 转成 `$/progress` 通知发回网关
         │
         ▼
-8. 网关把响应转发给所有在线用户页面
+8. 网关把响应转发给任务发起账号的在线页面
         │
         ▼
 9. 浏览器实时显示流式结果
@@ -302,21 +322,21 @@ data: {"jsonrpc": "2.0", "method": "stream.chunk", "params": {"task_id": "task-0
 - 本地 Agent 的 SSE 流以异步迭代读取，并发回网关
 - 任务取消通过 `AbortController` 实现
 
-## 9. 安全设计（Demo 版本与生产建议）
+## 9. 接入权限与生产配置
 
-### 9.1 Demo 版本已做
+### 9.1 平台负责的权限检查
 
 - AgentClient 只开 outbound，不监听外网
 - 网关与 Client 之间通过 WebSocket 通信，可升级 WSS
-- 用户只能管理自己的 Agent（Token 中的 user_id 即 owner_id）
+- 网关按凭据确定实例归属，按数字员工发布状态校验调用权限，按发起账号隔离会话和任务确认
 - 页面敏感操作二次确认
 
-### 9.2 生产必须补充
+### 9.2 部署与接入方的职责
 
-- **认证**：用户登录、AgentClient 接入 Token
-- **授权**：明确谁能调哪些 Agent
+- 维护账号和接入凭证，及时吊销停用的连接器及直连实例所用的凭证
+- 数字员工按服务端提供的发送人 ID、实例和会话隔离业务数据，按岗位授权工具
 - **终端授权**：敏感操作前弹窗让员工确认
-- **审计日志**：记录所有指令和响应
+- 按组织要求审计敏感操作，日志中避免保存凭据和会话正文
 - **TLS/WSS**：内网也建议启用 TLS
 - **命令沙箱**：限制 Agent 可执行的命令和访问的文件范围
 - **超时与熔断**：防止单个任务卡死或占用资源过久
@@ -328,8 +348,8 @@ data: {"jsonrpc": "2.0", "method": "stream.chunk", "params": {"task_id": "task-0
 |---------|------|------|
 | AgentClient 主动连网关 | 穿越 NAT/防火墙，无需开端口 | 网关是单点，需要高可用 |
 | WebSocket 全双工 | 实时、浏览器原生支持 | 连接有状态，需要心跳保活 |
-| AgentClient 内置适配器 | 本地 Agent 零侵入，形态无关 | 多一层本地进程 |
-| 本地 Agent 用 HTTP+SSE / stdio | 跨平台、语言无关、调试方便 | HTTP 方式多一个本地端口 |
+| AgentClient 内置适配器 | 本地程序只需实现约定的本地接口 | 多一层本地进程 |
+| 本地 Agent 用 HTTP+SSE / stdio / WS | 跨平台、语言无关、调试方便 | HTTP 方式多一个本地端口 |
 | 网关集中路由 | 统一管理、审计方便 | 网关性能需要随规模扩展 |
 
 这个架构在复杂度、实时性、跨平台性和对已有 Agent 的兼容性之间做了平衡，适合作为内部 Agent 管理平台的起点。

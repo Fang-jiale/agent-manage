@@ -1,4 +1,8 @@
 import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from './composer.js';
+import { decodeSessionCache, cacheReplacer, mergeRemoteSession as mergeSessionInfo, reconcileHistory } from './session-sync.js';
+import { colleagueView, colleaguePortrait as renderColleaguePortrait, presetForAgent, colleaguePresets } from './agent-colleague.js';
+import { createPeopleDirectory, humanInitials, identityBadge, matchesPerson } from './people.js';
+import { createDirectChat } from './direct-chat.js';
 
         (function() {
             const STORAGE_KEY = 'agent_manage_v1';
@@ -18,6 +22,61 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             let pendingRequests = new Map();
             let stickToBottom = true;
             let sessionQuery = '';
+            const conversationDrafts = new Map();
+            const registeredAgents = new Map();
+            let liveAgentList = [];
+            let agentRegistryReady = false;
+            let agentRegistryError = '', agentRegistryRequest = null;
+            // 工作台（home）与对话（chat）是独立视图：home 选中的收件人用本地草稿，不会把页面切到对话
+            let workspaceView = state.workspaceView || (state.currentAgentId ? 'chat' : 'home');
+            // 全局任务摘要：本账号跨会话、跨页面的进行中任务（task.list），只含元数据，不含输出与确认凭据
+            const globalTaskSummaries = new Map();
+            let taskSummaryCounts = { running: 0, waiting: 0 };
+            let taskSummaryVersion = '';
+            const taskSummarySync = { synced: false, stale: false, at: 0, error: '' };
+            let taskSummaryTimer = null, taskSummaryRunning = false, taskSummaryAgain = false;
+            let drawerAgentId = null, drawerTab = 'current', drawerPresetFilter = 'all';
+            // 形象预设：本机展示偏好，按「当前账号 + 真实 agent_id」保存；不写后端、不进会话历史
+            const PRESET_STORAGE_PREFIX = 'ywm-avatar-presets:@';
+            let presetCache = { userId: null, map: {} };
+            const drawerPeeks = new Map(); // sessionId -> 'loading' | 'shown' | 'error'
+            let teamFocusId = null;
+            let inboxKind = 'all';
+            const people = createPeopleDirectory({
+                rpc: rpcCall, owner: () => state.user?.id, online: () => wsConnected,
+                escapeHtml, escapeAttr, avatar: id => agentAvatarInner(state.agents[id], { agentId: id, size: 36 }),
+                openHuman: openColleague, openDigital: id => {
+                    if (!people.digital(id)) return;
+                    inboxKind = 'all'; sessionQuery = ''; els.sessionSearch.value = '';
+                    switchSidebarSection('sessions'); selectAgent(id);
+                },
+                onChange: directoryLoaded => {
+                    if (directoryLoaded) directChat.directoryChanged();
+                    handleAgentList({ agents: liveAgentList });
+                }
+            });
+            const directChat = createDirectChat({
+                rpc: rpcCall, currentUser: () => state.user, person: id => people.human(id),
+                online: () => wsConnected, sendWith: () => state.settings.sendWith,
+                onList: () => renderSessions(), onOpen: () => {
+                    saveComposer(); closeCmdMenu(); toggleSessionMenu(false); closeDrawer();
+                    document.getElementById('mainPane').hidden = true;
+                    setSidebarOpen(false);
+                },
+                onMenu: () => { switchSidebarSection('sessions'); setSidebarOpen(true); },
+                onExit: () => {
+                    document.getElementById('mainPane').hidden = false;
+                    if (state.user && wsConnected) renderChat(true);
+                }
+            });
+            function requestedAgentLink() {
+                const requested = new URLSearchParams(location.search).get('agent');
+                try {
+                    if (requested && requested.length <= 256) sessionStorage.setItem('ywmRequestedAgent', requested);
+                    return requested || sessionStorage.getItem('ywmRequestedAgent');
+                } catch { return requested; }
+            }
+            let pendingAgentLink = requestedAgentLink();
             const expandedTargets = new Set(); // 「消息」面板展开显示会话列表的聊天对象 key
             let composerFiles = [];
             const attachmentBlobs = new Map();
@@ -26,6 +85,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             let draftSaveTimer = null;
             let draftWarningShown = false;
             let composerVersion = 0;
+            let composerFocusKey = null;
             const readingAttachments = new Set();
             const drafts = new DraftStore(indexedDraftPersistence(window.indexedDB), () => {
                 if (draftWarningShown) return;
@@ -34,13 +94,19 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             });
 
             function currentDraftKey() {
-                return draftKey(state.user?.id, state.currentAgentId, getCurrentSession()?.id);
+                return draftKey(state.user?.id, state.currentAgentId, conversationView()?.id);
             }
 
             function saveComposer() {
                 clearTimeout(draftSaveTimer);
                 if (!composerKey || draftLoading) return;
-                drafts.write(composerKey, { text: els.messageInput.value, files: composerFiles });
+                let view;
+                try {
+                    const [userId, agentId, sessionId] = JSON.parse(composerKey);
+                    if (sessionId === 'draft') view = conversationDrafts.get(JSON.stringify([userId, agentId]));
+                } catch { /* Old or absent draft keys carry no directory. */ }
+                drafts.write(composerKey, { text: els.messageInput.value, files: composerFiles,
+                    ...(view?.isDraft ? { workdir: view.workdir || null } : {}) });
             }
 
             function resizeComposer() {
@@ -65,10 +131,36 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     if (composerKey !== key || composerVersion !== version) return;
                     els.messageInput.value = draft.text;
                     composerFiles = draft.files;
+                    const view = conversationView();
+                    if (view?.isDraft && Object.hasOwn(draft, 'workdir')) {
+                        view.workdir = draft.workdir;
+                        renderChatHeader();
+                        if (workspaceView === 'home') scheduleTeamRender();
+                    }
                     draftLoading = false;
                     renderAttachStrip();
                     resizeComposer();
                     updateInputState();
+                    if (composerFocusKey === key) { composerFocusKey = null; els.messageInput.focus(); }
+                });
+            }
+
+            function hasUnsentDraft(agentId = state.currentAgentId) {
+                const key = draftKey(state.user?.id, agentId, 'draft');
+                if (!key || isGroupKey(agentId)) return false;
+                const saved = drafts.peek(key);
+                const view = conversationDrafts.get(JSON.stringify([state.user?.id, agentId]));
+                return composerKey === key
+                    ? !!(els.messageInput.value.trim() || composerFiles.length || view?.workdir)
+                    : !!(saved?.text?.trim() || saved?.files?.length || saved?.workdir);
+            }
+
+            function warmLocalDraft(agentId) {
+                const key = draftKey(state.user?.id, agentId, 'draft');
+                if (!key || isGroupKey(agentId)) return;
+                const context = syncContext();
+                void drafts.read(key).then(() => {
+                    if (validSync(context) && state.currentAgentId === agentId) { renderSessionMenu(); renderChatHeader(); }
                 });
             }
 
@@ -87,7 +179,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 if (!composerKey || draftLoading || sending || readingAttachments.has(composerKey)) return;
                 const key = composerKey;
                 const userId = state.user?.id;
-                const session = getCurrentSession();
+                const session = conversationView();
                 const accepted = [];
                 let available = ATTACH_MAX_COUNT - composerFiles.length;
                 for (const f of fileList) {
@@ -114,12 +206,13 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                         reader.readAsDataURL(f);
                     })));
                     const draft = await drafts.read(key);
-                    if (state.user?.id !== userId || !state.sessions[session.agentId]?.[session.id]) return;
+                    if (state.user?.id !== userId || (!session?.isDraft && !state.sessions[session?.agentId]?.[session?.id])) return;
                     // Use the latest draft: users may have switched away and back or
                     // removed an older attachment while these files were being read.
                     const active = composerKey === key && !draftLoading;
                     const nextFiles = [...(active ? composerFiles : draft.files), ...files].slice(0, ATTACH_MAX_COUNT);
-                    drafts.write(key, { text: active ? els.messageInput.value : draft.text, files: nextFiles });
+                    drafts.write(key, { text: active ? els.messageInput.value : draft.text, files: nextFiles,
+                        ...(session?.isDraft ? { workdir: session.workdir || null } : {}) });
                     if (active) { composerFiles = nextFiles; renderAttachStrip(); }
                 } catch (error) {
                     showToast(error.message || '附件读取失败，请重新添加', 'error');
@@ -340,7 +433,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 els.chatSearchCount.classList.remove('can-load');
                 els.chatSearchCount.textContent = '加载中…';
                 try {
-                    await loadMessages(session, session.messages[0]?.createdAt);
+                    await loadMessages(session, session.messages.find(m => m.__server)?.createdAt);
                     renderChat(true);
                     filterMessages(els.chatSearchInput.value);
                 } catch (e) {
@@ -516,10 +609,13 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 const groups = [];
 
                 const actions = [
-                    { label: '新建会话', icon: ICONS.plus, run: newSession },
-                    { label: '搜索当前会话', icon: ICONS.search, run: () => toggleChatSearch(true) },
-                    { label: '导出当前会话', icon: ICONS.download, run: exportSession },
-                    { label: '导出当前会话为 JSON（全量）', icon: ICONS.download, run: () => exportSessionAs('json') },
+                    ...(state.currentAgentId ? [{ label: hasUnsentDraft() ? '继续未发送草稿' : '新建会话', icon: ICONS.plus, run: newSession }] : []),
+                    ...(getCurrentSession() ? [
+                        { label: '搜索当前会话', icon: ICONS.search, run: () => toggleChatSearch(true) },
+                        { label: '导出当前会话', icon: ICONS.download, run: exportSession },
+                        { label: '导出当前会话为 JSON（全量）', icon: ICONS.download, run: () => exportSessionAs('json') },
+                        { label: '清空当前会话', icon: ICONS.trash, run: clearCurrentSession }
+                    ] : []),
                     ...(isGroupKey(state.currentAgentId) ? [
                         { label: '群组协作模板（轮流/辩论/流水线）', icon: ICONS.plus, run: openRunModal },
                         { label: '本会话运行记录', icon: ICONS.search, run: openRunsModal }
@@ -530,7 +626,9 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                           applySettings(); saveState();
                       } },
                     { label: '打开设置', icon: ICONS.gear, run: openSettings },
-                    { label: '清空当前会话', icon: ICONS.trash, run: clearCurrentSession },
+                    { label: '接入设备', icon: ICONS.plus, run: () => { location.href = '/admin#connect'; } },
+                    ...(state.user?.role === 'admin' ? [{ label: '打开管理后台', icon: ICONS.gear,
+                        run: () => { location.href = '/admin'; } }] : []),
                 ].filter(a => match(a.label));
                 if (actions.length) groups.push(['命令', actions.map(a => ({ ...a, hint: '' }))]);
 
@@ -557,7 +655,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                         }));
                     if (sessions.length) groups.push(['会话', sessions]);
                 }
-                return groups;
+                return q ? groups : [...groups.filter(([name]) => name !== '命令'), ...groups.filter(([name]) => name === '命令')];
             }
 
             function renderPalette(query) {
@@ -626,7 +724,8 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             document.addEventListener('visibilitychange', () => {
                 if (!document.hidden) {
                     stopTitleFlash();
-                    renderAgents(); renderSessions(); // 后台跳过的定时刷新，回前台补一次
+                    renderAgents(); renderSessions();
+                    maybeRefreshOnFocus(); // 短暂切换标签不重复查询；离开较久再对账
                 }
             });
 
@@ -703,12 +802,9 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 headerChips: document.getElementById('headerChips'),
                 messages: document.getElementById('messages'),
                 emptyState: document.getElementById('emptyState'),
-                dashStats: document.getElementById('dashStats'),
                 dashGreeting: document.getElementById('dashGreeting'),
                 inputHint: document.getElementById('inputHint'),
                 dashRecent: document.getElementById('dashRecent'),
-                dashPickAgent: document.getElementById('dashPickAgent'),
-                dashPalette: document.getElementById('dashPalette'),
                 typingIndicator: document.getElementById('typingIndicator'),
                 typingAvatar: document.getElementById('typingAvatar'),
                 messageInput: document.getElementById('messageInput'),
@@ -828,7 +924,8 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 const fallback = {
                     token: '', user: null, agents: {}, sessions: {}, groups: {}, currentAgentId: null, currentSessionId: null,
                     settings: { themeMode: 'auto', sendWith: 'enter', density: 'comfortable', notifyOnDone: false },
-                    sidebarCollapsed: false, sidebarSection: 'sessions'
+                    sidebarCollapsed: false, sidebarSection: 'sessions',
+                    workspaceView: null, homeAgentId: null, teamView: null
                 };
                 try {
                     const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
@@ -849,7 +946,10 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                         currentSessionId: parsed.currentSessionId || null,
                         settings,
                         sidebarCollapsed: !!parsed.sidebarCollapsed,
-                        sidebarSection: ['sessions', 'agents', 'groups'].includes(parsed.sidebarSection) ? parsed.sidebarSection : 'sessions'
+                        sidebarSection: ['sessions', 'directory', 'agents', 'groups'].includes(parsed.sidebarSection) ? parsed.sidebarSection : 'sessions',
+                        workspaceView: ['home', 'chat'].includes(parsed.workspaceView) ? parsed.workspaceView : null,
+                        homeAgentId: typeof parsed.homeAgentId === 'string' ? parsed.homeAgentId : null,
+                        teamView: ['grid', 'list'].includes(parsed.teamView) ? parsed.teamView : null
                     };
                 } catch (e) {
                     return fallback;
@@ -872,8 +972,8 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 return sessions;
             }
 
-            function writeLocal(key, value) {
-                try { localStorage.setItem(key, JSON.stringify(value)); }
+            function writeLocal(key, value, replacer) {
+                try { localStorage.setItem(key, JSON.stringify(value, replacer)); return true; }
                 catch (e) {
                     console.warn('localStorage write failed:', key, e);
                     if (!storageQuotaWarned) {
@@ -884,42 +984,47 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 }
             }
 
-            function loadSessionsFromStorage() {
-                const out = {};
+            function sessionStoragePrefix(userId = state.user?.id) {
+                return SESSIONS_PREFIX + '@' + encodeURIComponent(userId || '') + '/';
+            }
+            function loadSessionsFromStorage(userId) {
+                if (!userId) return {};
+                const out = {}, scoped = sessionStoragePrefix(userId);
                 for (let i = 0; i < localStorage.length; i++) {
                     const k = localStorage.key(i);
-                    if (!k || !k.startsWith(SESSIONS_PREFIX)) continue;
-                    try {
-                        out[k.slice(SESSIONS_PREFIX.length)] = JSON.parse(localStorage.getItem(k) || '{}');
-                    } catch (e) { /* 单个 key 损坏跳过 */ }
+                    if (!k?.startsWith(scoped)) continue;
+                    out[k.slice(scoped.length)] = decodeSessionCache(localStorage.getItem(k));
+                }
+                // 迁移只在首次读取旧缓存账号时进行；完成后移除无账号的旧 key。
+                const legacyKeys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i))
+                    .filter(k => k?.startsWith(SESSIONS_PREFIX) && !k.startsWith(SESSIONS_PREFIX + '@'));
+                for (const k of legacyKeys) {
+                    const target = k.slice(SESSIONS_PREFIX.length);
+                    if (!(target in out)) out[target] = decodeSessionCache(localStorage.getItem(k));
+                    if (writeLocal(scoped + target, out[target], cacheReplacer)) localStorage.removeItem(k);
+                }
+                return out;
+            }
+            function loadSplitSessions(parsed) {
+                if (!parsed.user?.id) return {};
+                const out = loadSessionsFromStorage(parsed.user.id);
+                for (const [target, value] of Object.entries(parsed.sessions || {})) {
+                    out[target] = decodeSessionCache(value);
                 }
                 return out;
             }
 
-            // 兼容拆分前的单 key 布局：发现内嵌 sessions 时迁到拆分 key 并从核心数据抹掉；
-            // 迁移写入失败则维持旧布局，下次保存自动重试
-            function loadSplitSessions(parsed) {
-                const embedded = parsed.sessions;
-                if (embedded && Object.keys(embedded).length) {
-                    Object.keys(embedded).forEach(k => writeLocal(SESSIONS_PREFIX + k, embedded[k]));
-                    try {
-                        const { sessions, ...rest } = parsed;
-                        localStorage.setItem(STORAGE_KEY, JSON.stringify(rest));
-                    } catch (e) { /* ignore */ }
-                    return embedded;
-                }
-                return loadSessionsFromStorage();
-            }
-
             function writeCoreState() {
                 const { sessions, ...core } = state;
+                // Shared profiles are authoritative only in the current directory.
+                core.agents = Object.fromEntries(Object.entries(core.agents).filter(([, a]) => !a?.digital));
                 writeLocal(STORAGE_KEY, core);
             }
 
             function writeTargetSessions(targetKey) {
                 const sessions = state.sessions[targetKey];
                 if (!sessions || Object.keys(sessions).length === 0) {
-                    localStorage.removeItem(SESSIONS_PREFIX + targetKey);
+                    localStorage.removeItem(sessionStoragePrefix() + targetKey);
                     return;
                 }
                 // 落盘前瘦身：剥离超长 base64（结果图/内嵌附件 data），只留 url——
@@ -928,22 +1033,17 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 // 同时按 prune 规则截断目标内会话数（原先只在 loadState 跑一次，
                 // 长驻页面期间会话数无上限增长）。
                 const pruned = pruneSessions({ [targetKey]: sessions })[targetKey];
-                writeLocal(SESSIONS_PREFIX + targetKey, JSON.stringify(pruned, (key, value) => {
-                    if ((key === 'data' || key === 'dataUrl') && typeof value === 'string' && value.length > 4096) {
-                        return undefined;
-                    }
-                    return value;
-                }));
+                writeLocal(sessionStoragePrefix() + targetKey, pruned, cacheReplacer);
             }
 
             function saveState() {
                 writeCoreState();
                 Object.keys(state.sessions).forEach(writeTargetSessions);
                 // 清掉已不存在目标的残留 key（删会话/解散群组后）
-                const known = new Set(Object.keys(state.sessions).map(k => SESSIONS_PREFIX + k));
+                const known = new Set(Object.keys(state.sessions).map(k => sessionStoragePrefix() + k));
                 for (let i = localStorage.length - 1; i >= 0; i--) {
                     const k = localStorage.key(i);
-                    if (k && k.startsWith(SESSIONS_PREFIX) && !known.has(k)) localStorage.removeItem(k);
+                    if (k && k.startsWith(sessionStoragePrefix()) && !known.has(k)) localStorage.removeItem(k);
                 }
             }
 
@@ -983,6 +1083,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
 
             function formatTime(ts) {
                 const d = new Date(ts);
+                if (!Number.isFinite(d.getTime())) return '—';
                 const today = new Date();
                 const hm = d.getHours().toString().padStart(2, '0') + ':' + d.getMinutes().toString().padStart(2, '0');
                 if (d.toDateString() === today.toDateString()) return hm;
@@ -990,6 +1091,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             }
 
             function relativeTime(ts) {
+                if (!Number.isFinite(Number(ts)) || !ts) return '时间未知';
                 const diff = Date.now() - ts;
                 if (diff < 60_000) return '刚刚';
                 if (diff < 3600_000) return Math.floor(diff / 60000) + ' 分钟前';
@@ -1028,7 +1130,25 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             }
 
             function currentUserName() {
-                return state.user?.name || '';
+                return people.human(state.user?.id)?.display_name || state.user?.name || '';
+            }
+
+            function identityForAgent(agent) {
+                return identityBadge(!agent ? 'unavailable' : agent.digital ? 'digital' : 'private');
+            }
+
+            function openColleague(id) {
+                if (!people.human(id) || id === state.user?.id) return;
+                inboxKind = 'all'; sessionQuery = ''; els.sessionSearch.value = '';
+                switchSidebarSection('sessions');
+                directChat.open(id);
+                setSidebarOpen(false);
+            }
+
+            function resetPeople() {
+                inboxKind = 'all'; sessionQuery = ''; els.sessionSearch.value = '';
+                people.reset(); directChat.reset();
+                registeredAgents.clear(); liveAgentList = []; agentRegistryReady = false;
             }
 
             function agentTypeIcon(agent) {
@@ -1041,10 +1161,34 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 return ICONS.terminal;
             }
 
-            // 品牌 logo 优先，否则按能力推断的类型图标
-            function agentAvatarInner(agent) {
-                if (agent?.logo_url) return '<img class="agent-brand-logo" src="' + escapeAttr(agent.logo_url) + '" alt="">';
-                return agentTypeIcon(agent);
+            // 小头像与工位形象共用角色选择；静态头部特写便于识别。
+            function agentAvatarInner(agent, { size = 30, agentId, decorative = true } = {}) {
+                const identity = agent?.id || agent?.agent_id || agentId || 'agent-unassigned';
+                const source = agent || { id: identity, name: agentId || '智能体' };
+                const pixels = Number.isFinite(size) ? Math.min(240, Math.max(24, Math.round(size))) : 30;
+                return '<span class="agent-character' + (agent?.digital ? ' digital-avatar' : '') + '"' + (decorative ? ' aria-hidden="true"' : '') + ' data-agent-avatar="' + escapeAttr(identity) + '" data-avatar-size="' + pixels + '">' +
+                    colleaguePortrait(source, colleagueView(source, { connected: wsConnected, synced: agentRegistryReady }),
+                        { size: pixels, framing: 'avatar' }) + '</span>';
+            }
+
+            // 品牌代表产品来源，不覆盖具体实例的人物头像。
+            function agentBrandHtml(agent, { compact = false } = {}) {
+                const name = String(agent?.brandName || agent?.brand_name || agent?.brandId || agent?.brand_id || '').trim();
+                const logo = typeof agent?.logo_url === 'string' ? agent.logo_url.trim() : '';
+                if (!name && !logo) return '';
+                const label = name || '产品品牌';
+                const safeLogo = /^(?:\/(?!\/)|https?:\/\/)/i.test(logo) ? logo : '';
+                return '<span class="agent-brand-badge' + (compact ? ' is-compact' : '') + '" title="' + escapeAttr('品牌：' + label) + '"' +
+                    (compact ? ' role="img" aria-label="' + escapeAttr('品牌：' + label) + '"' : '') + '>' +
+                    '<span class="agent-brand-icon" aria-hidden="true"><span>' + escapeHtml(Array.from(label)[0].toUpperCase()) + '</span>' +
+                        (safeLogo ? '<img class="agent-brand-image" src="' + escapeAttr(safeLogo) + '" alt="" loading="lazy" decoding="async">' : '') +
+                    '</span>' + (compact ? '' : '<span class="agent-brand-name">' + escapeHtml(label) + '</span>') + '</span>';
+            }
+
+            function roleWithoutBrand(agent, view) {
+                const brand = agent?.brandName || agent?.brand_name;
+                if (brand && view.role === brand) return '';
+                return brand && view.role.startsWith(brand + ' · ') ? view.role.slice(brand.length + 3) : view.role;
             }
 
             function platformIcon(os) {
@@ -1065,6 +1209,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 banner.textContent = status === 'connecting'
                     ? text + ' 可以继续编辑草稿；已有任务将在连接恢复后同步状态。'
                     : '连接已断开。可以继续编辑草稿，连接恢复后再发送。';
+                if (status === 'connected') refreshHistorySyncNotice();
             }
 
             function showToast(message, type = 'info', duration = 3000) {
@@ -1139,7 +1284,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
 
             function isAdmin() { return state.user?.role === 'admin'; }
 
-            // 管理后台对普通用户即个人控制台（我的智能体/设备密钥/配对码），全员可见
+            // 管理后台对普通用户即个人控制台（我的智能体/接入凭证/配对码），全员可见
             function updateAdminBtn() {
                 els.adminBtn.style.display = state.user ? '' : 'none';
                 els.adminBtn.title = isAdmin() ? '管理后台' : '个人中心';
@@ -1147,130 +1292,204 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             }
 
 
-            function closeDrawer() {
-                els.agentDrawer.classList.remove('open');
-                els.drawerOverlay.classList.remove('open');
+            function markOpenTeamCard(agentId) {
+                document.querySelectorAll('.team-card').forEach(card => card.classList.toggle('is-open', !!agentId && card.dataset.teamAgent === agentId));
             }
 
-            function openAgentDrawer(agentId) {
-                const a = state.agents[agentId];
-                if (!a) return;
-                const statusText = a.online ? (a.busy ? '忙碌' : '在线') : '离线';
-                const statusClass = a.online ? (a.busy ? 'busy' : 'online') : 'offline';
-                const kv = [];
-                kv.push(['状态', '<span class="status-dot ' + statusClass + '"></span> ' + statusText]);
-                if (a.lastHeartbeat) kv.push(['最近心跳', relativeTime(a.lastHeartbeat)]);
-                if (a.platform?.os) kv.push(['平台', '<span class="kv-platform"><span class="chip-platform-icon">' + platformIcon(a.platform.os) + '</span>' + escapeHtml(a.platform.os + ' / ' + (a.platform.arch || '?')) + '</span>']);
-                if (a.platform?.hostname) kv.push(['主机名', escapeHtml(a.platform.hostname)]);
-                if (a.owner) kv.push(['所有者', escapeHtml(a.owner)]);
-                kv.push(['ID', escapeHtml(agentId)]);
+            function closeDrawer() {
+                const returnId = drawerAgentId;
+                // 先把焦点移出面板，再设 aria-hidden，避免读屏器仍停在被隐藏的元素上
+                if (els.agentDrawer.contains(document.activeElement)) document.activeElement.blur();
+                els.agentDrawer.classList.remove('open');
+                els.agentDrawer.setAttribute('inert', '');
+                els.agentDrawer.setAttribute('aria-hidden', 'true');
+                els.drawerOverlay.classList.remove('open');
+                drawerAgentId = null;
+                if (!returnId) return;
+                markOpenTeamCard(null);
+                // 卡片可能已因状态更新重绘：原焦点元素失效时回到同一智能体的卡片
+                if (workspaceView === 'home') setTimeout(() => {
+                    const active = document.activeElement;
+                    if (active && active !== document.body && document.contains(active)) return;
+                    [...document.querySelectorAll('.team-card')].find(card => card.dataset.teamAgent === returnId)?.focus();
+                }, 0);
+            }
 
-                let capsHtml = '';
-                const caps = a.capabilities || [];
-                if (caps.length) {
-                    capsHtml = '<div class="drawer-section"><div class="drawer-section-title">能力</div>' + caps.map(c =>
-                        '<div class="drawer-cap">' +
-                            '<span class="drawer-cap-name">' + escapeHtml(c.name || c.type) + '</span>' +
-                            '<span class="drawer-cap-type">' + escapeHtml(c.type || '') + '</span>' +
-                            (c.description ? '<div class="drawer-cap-desc">' + escapeHtml(c.description) + '</div>' : '') +
-                        '</div>').join('') + '</div>';
-                }
-
-                // 统计：当前 agent 下会话数、累计消息数
-                const sessions = Object.values(state.sessions[agentId] || {});
-                const sessionCount = sessions.length;
-                const totalMessages = sessions.reduce((n, s) => n + (s.messages?.length || 0), 0);
-                const statsHtml =
-                    '<div class="drawer-section"><div class="drawer-section-title">使用情况</div>' +
-                    '<div class="drawer-stats">' +
-                        '<div class="drawer-stat"><div class="ds-num">' + sessionCount + '</div><div class="ds-label">会话</div></div>' +
-                        '<div class="drawer-stat"><div class="ds-num">' + totalMessages + '</div><div class="ds-label">消息</div></div>' +
-                    '</div></div>';
-
-                // 最近任务：取该 agent 下所有会话最新一条 assistant 消息，按时间降序取前 5
-                const recent = sessions
-                    .flatMap(s => (s.messages || []).map(m => ({ session: s, msg: m })))
-                    .filter(x => x.msg.role === 'assistant')
-                    .sort((a, b) => (b.msg.createdAt || 0) - (a.msg.createdAt || 0))
-                    .slice(0, 5);
-                let recentHtml = '';
-                if (recent.length > 0) {
-                    recentHtml = '<div class="drawer-section"><div class="drawer-section-title">最近任务</div>' +
-                        recent.map(x => {
-                            const m = x.msg;
-                            const preview = stripMarkdown(m.chunks?.length
-                                ? (m.chunks.map(c => c.text || '').join('') || m.errorText || '')
-                                : (m.errorText || ''));
-                            const statusDot = m.errorText ? 'err' : (m.done ? 'done' : 'run');
-                            return '<div class="drawer-recent" data-session-id="' + escapeAttr(x.session.id) + '">' +
-                                '<span class="dr-dot ' + statusDot + '"></span>' +
-                                '<div class="dr-main">' +
-                                    '<div class="dr-preview">' + escapeHtml(preview || '(空)') + '</div>' +
-                                    '<div class="dr-meta">' + escapeHtml(x.session.title || '会话') + ' · ' + relativeTime(m.createdAt || 0) + '</div>' +
-                                '</div></div>';
-                        }).join('') + '</div>';
-                }
-
-                const displayName = agentDisplayName(a);
-                els.drawerBody.innerHTML =
-                    '<div class="drawer-hero">' +
-                        '<span class="agent-avatar" style="background:' + avatarColor(a.name || agentId) + '">' +
-                            agentAvatarInner(a) + '</span>' +
-                        '<div><div class="drawer-hero-name">' + escapeHtml(displayName) + '</div>' +
-                        '<div class="drawer-hero-sub">' + escapeHtml(agentId) + '</div></div>' +
-                    '</div>' +
-                    '<div class="drawer-section"><div class="drawer-section-title">信息</div>' +
-                    kv.map(([k, v]) => '<div class="drawer-kv"><span class="k">' + k + '</span><span class="v">' + v + '</span></div>').join('') +
-                    '</div>' +
-                    '<div class="drawer-section"><div class="drawer-section-title">备注名</div>' +
-                        '<div class="nickname-row">' +
-                            '<input type="text" id="nicknameInput" class="nickname-input" maxlength="256" ' +
-                                'placeholder="' + (a.nickname ? '' : '给这个 智能体 起个备注名（可选）') + '" value="' + escapeAttr(a.nickname || '') + '">' +
-                            '<button class="btn btn-primary btn-sm" id="nicknameSaveBtn">保存</button>' +
-                        '</div>' +
-                        '<div class="nickname-hint">仅自己可见；清空后保存即删除备注</div>' +
-                    '</div>' +
-                    statsHtml +
-                    capsHtml +
-                    recentHtml;
-                els.drawerBody.querySelector('#nicknameSaveBtn').onclick = async () => {
-                    const input = els.drawerBody.querySelector('#nicknameInput');
-                    const btn = els.drawerBody.querySelector('#nicknameSaveBtn');
-                    const nickname = (input.value || '').trim();
-                    btn.disabled = true;
-                    try {
-                        const r = await rpcCall('agent.set_nickname', { agent_id: agentId, nickname });
-                        const target = state.agents[agentId];
-                        if (target) {
-                            target.nickname = r.nickname ?? null;
-                            saveState();
-                        }
-                        renderAgents();
-                        renderGroups();
-                        renderChatHeader();
-                        renderChat(true);
-                        showToast(r.nickname ? '备注名已保存' : '备注名已清除', 'success');
-                        openAgentDrawer(agentId);
-                    } catch (e) {
-                        showToast('保存失败：' + (e.message || e), 'error');
-                        btn.disabled = false;
-                    }
-                };
-                // 点击最近任务跳转到对应会话
-                els.drawerBody.querySelectorAll('.drawer-recent').forEach(el => {
-                    el.onclick = () => {
-                        const sid = el.getAttribute('data-session-id');
-                        closeDrawer();
-                        if (state.currentAgentId === agentId) {
-                            selectSession(sid);
-                        } else {
-                            selectAgent(agentId);
-                            setTimeout(() => selectSession(sid), 100);
-                        }
-                    };
-                });
+            // 工位：当前任务 / 工作记录 / 资料。身份始终是 agent_id；同一产品在不同设备上是不同的工位
+            function openAgentDrawer(agentId, tab) {
+                if (!state.agents[agentId] || isGroupKey(agentId)) return;
+                drawerAgentId = agentId;
+                drawerTab = ['current', 'history', 'profile'].includes(tab) ? tab : 'current';
+                drawerPresetFilter = 'all';
+                drawerPeeks.clear();
+                renderAgentDrawer();
+                els.agentDrawer.removeAttribute('inert');
+                els.agentDrawer.removeAttribute('aria-hidden');
                 els.agentDrawer.classList.add('open');
                 els.drawerOverlay.classList.add('open');
+                markOpenTeamCard(agentId);
+            }
+
+            function agentNameSource(a) {
+                if (a.nickname && a.nickname.trim()) return '你设置的备注名';
+                if (a.name && a.name !== a.id) return '智能体注册名称';
+                if (a.brandName) return '产品名称';
+                return '智能体标识';
+            }
+
+            function lastAssistantText(session) {
+                const m = [...(session.messages || [])].reverse().find(x => x.role === 'assistant');
+                if (!m) return null;
+                const text = stripMarkdown((m.chunks || []).filter(c => c.type === 'text').map(c => c.text || '').join('') || m.errorText || '');
+                return { text: text.length > 140 ? text.slice(0, 140) + '…' : text, error: !!m.errorText, done: !!m.done, at: m.createdAt };
+            }
+
+            function presetPickerHtml(agent) {
+                const presets = colleaguePresets();
+                const chosen = getColleaguePreset(agent.id);
+                const current = presetForAgent(agent, chosen || undefined).id;
+                const fallback = presetForAgent(agent).id;
+                const males = presets.filter(p => p.gender === 'male').length;
+                const females = presets.filter(p => p.gender === 'female').length;
+                const filterable = males > 0 && females > 0;
+                const filter = filterable ? drawerPresetFilter : 'all';
+                const shown = presets.filter(p => filter === 'all' || p.gender === filter);
+                const neutral = { pose: 'neutral', status: 'idle', presence: 'online', label: '' };
+                return '<section class="ws-section ws-presets" aria-labelledby="wsPresetTitle">' +
+                    '<div class="ws-subtitle" id="wsPresetTitle">形象 <span class="ws-pref-tag">本机展示偏好</span></div>' +
+                    '<p class="ws-preset-hint">形象与聊天头像一起更换。只改变你的账号在这台设备上的展示，品牌标识单独保留。</p>' +
+                    (filterable ? '<div class="home-segmented ws-preset-filter" role="group" aria-label="按形象筛选">' +
+                        [['all', '全部', presets.length], ['male', '男', males], ['female', '女', females]].map(([k, l, n]) =>
+                            '<button type="button" data-preset-filter="' + k + '" data-key="preset-filter-' + k + '" aria-pressed="' + (filter === k) + '">' + l + ' ' + n + '</button>').join('') +
+                    '</div>' : '') +
+                    '<div class="ws-preset-grid" role="radiogroup" aria-labelledby="wsPresetTitle">' +
+                    shown.map(p => '<label class="preset-option">' +
+                        '<input type="radio" class="preset-input visually-hidden" name="wsPreset" value="' + escapeAttr(p.id) + '" data-key="preset-' + escapeAttr(p.id) + '"' + (p.id === current ? ' checked' : '') + '>' +
+                        '<span class="preset-card"><span class="preset-thumb" aria-hidden="true">' +
+                            renderColleaguePortrait({ id: agent.id }, neutral, { size: 56, preset: p.id }) + '</span>' +
+                            '<span class="preset-label">' + escapeHtml(p.label || p.id) + (p.id === fallback ? '<span class="preset-default">默认</span>' : '') + '</span>' +
+                        '</span></label>').join('') +
+                    '</div>' +
+                    (chosen ? '<button type="button" class="btn btn-ghost btn-sm ws-preset-reset" data-preset-reset data-key="preset-reset">恢复默认形象</button>' : '') +
+                    '</section>';
+            }
+
+            function renderAgentDrawer() {
+                const agentId = drawerAgentId;
+                const a = state.agents[agentId];
+                if (!a) { closeDrawer(); return; }
+                const focusKey = els.agentDrawer.contains(document.activeElement) ? document.activeElement?.dataset?.key : null;
+                const view = colleagueView(a, { tasks: colleagueTasks(), connected: wsConnected, synced: agentRegistryReady });
+                const sessions = Object.values(state.sessions[agentId] || {}).sort((x, y) => (y.updatedAt || 0) - (x.updatedAt || 0));
+                const latest = sessions[0];
+                const tabs = [['current', '当前任务'], ['history', '工作记录'], ['profile', '资料']];
+                let panel = '';
+                if (drawerTab === 'current') {
+                    const summaries = [...globalTaskSummaries.values()].filter(t => t.agent_id === agentId)
+                        .sort((x, y) => Number(y.status === 'waiting') - Number(x.status === 'waiting') || summaryTime(y) - summaryTime(x));
+                    if (summaries.length) {
+                        panel += '<ul class="ws-list">' + summaries.map(t => '<li>' + summaryItemHtml(t, { compact: true }) + '</li>').join('') + '</ul>';
+                    } else {
+                        panel += '<p class="ws-empty">' + (taskSummarySync.synced ? '当前没有进行中的任务。' : '任务概况尚未同步，连接后会显示进行中的任务。') + '</p>';
+                    }
+                    if (taskSummarySync.stale) panel += '<p class="ws-note">任务概况可能不是最新' + (taskSummarySync.at ? '（上次同步 ' + relativeTime(taskSummarySync.at) + '）' : '') + '。</p>';
+                    if (latest) {
+                        panel += '<div class="ws-subtitle">最近对话</div>' + sessionRowHtml(latest, { peek: true });
+                    }
+                } else if (drawerTab === 'history') {
+                    panel = sessions.length
+                        ? '<ul class="ws-list">' + sessions.slice(0, 30).map(sx => '<li>' + sessionRowHtml(sx, { peek: true }) + '</li>').join('') + '</ul>' +
+                          (sessions.length > 30 ? '<p class="ws-note">仅显示最近 30 个会话，更早的会话可在左侧「消息」中搜索。</p>' : '')
+                        : '<p class="ws-empty">还没有与这个智能体的对话记录。</p>';
+                } else {
+                    const platform = a.platform || {};
+                    const caps = (a.capabilities || []).filter(c => c && c.type !== 'command');
+                    const facts = [
+                        ['显示名称', escapeHtml(view.name) + ' <span class="ws-muted">（' + agentNameSource(a) + '）</span>'],
+                        ['智能体标识', '<code>' + escapeHtml(agentId) + '</code>'],
+                        a.brandName ? ['产品', escapeHtml(a.brandName)] : null,
+                        platform.hostname ? ['设备', escapeHtml(platform.hostname)] : null,
+                        platform.os ? ['系统', escapeHtml(platform.os + (platform.arch ? ' / ' + platform.arch : ''))] : null,
+                        a.owner ? ['所有者', escapeHtml(a.owner)] : null,
+                        a.lastHeartbeat ? ['最近心跳', relativeTime(a.lastHeartbeat)] : null
+                    ].filter(Boolean);
+                    panel = '<section class="ws-section"><div class="ws-subtitle">备注名</div>' +
+                        '<div class="nickname-row"><input type="text" id="nicknameInput" class="nickname-input" maxlength="256" data-key="ws-nickname" ' +
+                            'aria-label="备注名" placeholder="' + (a.nickname ? '' : '给这个智能体起个备注名（可选）') + '" value="' + escapeAttr(a.nickname || '') + '">' +
+                        '<button class="btn btn-primary btn-sm" id="nicknameSaveBtn" data-key="ws-nickname-save">保存</button></div>' +
+                        '<div class="nickname-hint">仅自己可见；清空后保存即删除备注。</div></section>' +
+                        presetPickerHtml(a) +
+                        '<section class="ws-section"><div class="ws-subtitle">运行信息 <span class="ws-muted">（来自设备上报）</span></div>' +
+                        '<dl class="ws-facts">' + facts.map(([k, v]) => '<dt>' + k + '</dt><dd>' + v + '</dd>').join('') + '</dl></section>' +
+                        (caps.length ? '<section class="ws-section"><div class="ws-subtitle">能力</div>' + caps.map(c =>
+                            '<div class="drawer-cap"><span class="drawer-cap-name">' + escapeHtml(c.name || c.type) + '</span>' +
+                            '<span class="drawer-cap-type">' + escapeHtml(c.type || '') + '</span>' +
+                            (c.description ? '<div class="drawer-cap-desc">' + escapeHtml(c.description) + '</div>' : '') + '</div>').join('') + '</section>' : '');
+                }
+                if (drawerTab === 'profile' && a.digital) {
+                    const fields = [['员工 ID', a.digital.employee_id], ['部门', a.digital.department], ['岗位', a.digital.position]];
+                    panel = '<section class="ws-section"><div class="ws-subtitle">员工档案</div><dl class="ws-facts">' +
+                        fields.filter(([, value]) => value).map(([name, value]) => '<dt>' + name + '</dt><dd>' + escapeHtml(value) + '</dd>').join('') +
+                        '</dl><p class="ws-note">全员可联系。这里只展示你与该员工的对话。</p></section>';
+                }
+                els.drawerBody.innerHTML =
+                    '<div class="ws-hero">' + colleaguePortrait(a, view, { size: 96 }) +
+                        '<div class="ws-id"><div class="ws-name">' + escapeHtml(view.name) + identityForAgent(a) + '</div>' +
+                        (agentBrandHtml(a) ? '<div class="ws-brand-row">' + agentBrandHtml(a) + '</div>' : '') +
+                        (roleWithoutBrand(a, view) && view.role !== view.name ? '<div class="ws-role">' + escapeHtml(roleWithoutBrand(a, view)) + '</div>' : '') +
+                        '<div class="ws-device">' + escapeHtml(a.digital ? employeeDescription(a.digital) : view.device) + '</div>' +
+                        teamStatusHtml(view) + '</div></div>' +
+                    '<div class="ws-actions">' +
+                        '<button type="button" class="btn btn-primary" data-drawer-assign data-key="ws-assign">交办新任务</button>' +
+                        '<button type="button" class="btn btn-ghost" data-drawer-continue data-key="ws-continue"' + (latest ? '' : ' disabled title="还没有对话"') + '>继续对话</button>' +
+                    '</div>' +
+                    '<div class="ws-tabs" role="tablist" aria-label="工位">' + tabs.map(([k, l]) =>
+                        '<button type="button" role="tab" id="wsTab-' + k + '" data-ws-tab="' + k + '" data-key="ws-tab-' + k + '" aria-controls="wsPanel" aria-selected="' + (drawerTab === k) + '" tabindex="' + (drawerTab === k ? 0 : -1) + '">' + l + '</button>').join('') +
+                    '</div>' +
+                    '<div class="ws-panel" id="wsPanel" role="tabpanel" aria-labelledby="wsTab-' + drawerTab + '">' + panel + '</div>';
+                if (focusKey) els.drawerBody.querySelector('[data-key="' + CSS.escape(focusKey) + '"]')?.focus();
+            }
+
+            async function saveDrawerNickname() {
+                const agentId = drawerAgentId;
+                const input = els.drawerBody.querySelector('#nicknameInput');
+                const btn = els.drawerBody.querySelector('#nicknameSaveBtn');
+                if (!agentId || !input || !btn) return;
+                const nickname = (input.value || '').trim();
+                btn.disabled = true;
+                try {
+                    const r = await rpcCall('agent.set_nickname', { agent_id: agentId, nickname });
+                    const target = state.agents[agentId];
+                    if (target) {
+                        target.nickname = r.nickname ?? null;
+                        saveState();
+                    }
+                    renderAgents();
+                    renderGroups();
+                    renderChatHeader();
+                    renderChat(true);
+                    showToast(r.nickname ? '备注名已保存' : '备注名已清除', 'success');
+                    if (drawerAgentId === agentId) renderAgentDrawer();
+                } catch (e) {
+                    showToast('保存失败：' + (e.message || e), 'error');
+                    btn.disabled = false;
+                }
+            }
+
+            // 工作记录按需取消息：只在用户展开某条记录时加载该会话的最新一页
+            async function peekSession(sessionId) {
+                const session = findSession(sessionId);
+                if (!session) return;
+                if (drawerPeeks.get(sessionId) === 'shown') { drawerPeeks.delete(sessionId); renderAgentDrawer(); return; }
+                if (session.messages?.length || loadedSessions.has(sessionId) || !wsConnected) {
+                    drawerPeeks.set(sessionId, 'shown'); renderAgentDrawer(); return;
+                }
+                drawerPeeks.set(sessionId, 'loading'); renderAgentDrawer();
+                try {
+                    await syncSessionFromServer(session);
+                    drawerPeeks.set(sessionId, 'shown');
+                } catch { drawerPeeks.set(sessionId, 'error'); }
+                if (drawerAgentId) renderAgentDrawer();
             }
 
             const darkMq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -1326,112 +1545,256 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 return state.sessions[state.currentAgentId]?.[state.currentSessionId] || null;
             }
 
+            // Browsing an agent opens a local draft; only sending creates a server session.
+            function conversationView() {
+                const session = getCurrentSession();
+                if (session) return session;
+                const agentId = state.currentAgentId;
+                if (!state.user?.id || !state.agents[agentId] || isGroupKey(agentId)) return null;
+                const key = JSON.stringify([state.user.id, agentId]);
+                if (!conversationDrafts.has(key)) conversationDrafts.set(key, {
+                    id: 'draft', agentId, title: '新对话', messages: [], messageCount: 0,
+                    workdir: null, isDraft: true
+                });
+                return conversationDrafts.get(key);
+            }
+
             /* ---------- 服务端会话/消息同步 ---------- */
 
-            const loadedSessions = new Set(); // 本次页面生命周期内已从服务端加载过消息的会话
+            const loadedSessions = new Set();
+            const sessionSyncFailures = new Set();
+            const sessionInfoFailures = new Set();
+            let sessionSyncEpoch = 0;
+            let directoryMutation = 0;
+            let directoryRead = 0;
+            const sessionReadVersions = new Map();
+            const sessionMutationVersions = new Map();
+            const streamVersions = new Map();
+            const inFlightUserMessages = new Set();
+            let serverSyncTimer = null;
+            let serverSyncRunning = false;
+            let serverSyncAgain = false;
+            const dirtySessionIds = new Set();
 
+            function refreshHistorySyncNotice() {
+                if (!wsConnected || !state.user) return;
+                const banner = document.getElementById('connectionBanner');
+                const failed = sessionSyncFailures.has('*') || sessionSyncFailures.has(state.currentSessionId);
+                banner.hidden = !failed;
+                if (failed) banner.textContent = '会话记录暂时未能与服务器同步，当前内容已保留；恢复后会自动重试。';
+            }
+            function syncContext() { return { epoch: sessionSyncEpoch, owner: state.user?.id }; }
+            function validSync(context) {
+                return wsConnected && context.epoch === sessionSyncEpoch && context.owner === state.user?.id;
+            }
+            function invalidateSession(sessionId) {
+                sessionReadVersions.set(sessionId, (sessionReadVersions.get(sessionId) || 0) + 1);
+                sessionMutationVersions.set(sessionId, (sessionMutationVersions.get(sessionId) || 0) + 1);
+            }
+            function findSession(sessionId) {
+                for (const sessions of Object.values(state.sessions)) if (sessions[sessionId]) return sessions[sessionId];
+                return null;
+            }
+            const SYNC_FALLBACK_MS = 5 * 60_000;
+            const FOCUS_SYNC_AFTER_MS = 30_000;
+            let directoryDirty = false;
+            let forceServerSync = false;
+            let directoryVersion = null;
+            let lastServerRefreshAt = Date.now();
+            const sessionInfoReads = new Map();
+            const historySyncInFlight = new Map();
+
+            function requestServerSync(sessionId, { directory = !sessionId, force = false } = {}) {
+                if (sessionId) dirtySessionIds.add(sessionId);
+                directoryDirty ||= directory;
+                forceServerSync ||= force;
+                if (!wsConnected) return;
+                if (serverSyncRunning) { serverSyncAgain = true; return; }
+                if (serverSyncTimer) return;
+                serverSyncTimer = setTimeout(() => {
+                    serverSyncTimer = null;
+                    void refreshServerState({ requested: true });
+                }, 80);
+            }
+            function maybeRefreshOnFocus() {
+                if (document.hidden || !wsConnected) return;
+                if (taskSummarySync.stale) requestTaskSummarySync();
+                if (Date.now() - lastServerRefreshAt < FOCUS_SYNC_AFTER_MS && !dirtySessionIds.size && !sessionSyncFailures.size) return;
+                requestServerSync();
+                requestTaskSummarySync();
+            }
+            async function refreshServerState({ requested = false, force = false } = {}) {
+                if (!requested) directoryDirty = true;
+                forceServerSync ||= force;
+                if (!wsConnected) return;
+                if (serverSyncRunning) { serverSyncAgain = true; return; }
+                serverSyncRunning = true;
+                lastServerRefreshAt = Date.now();
+                const context = syncContext();
+                try {
+                    do {
+                        serverSyncAgain = false;
+                        const full = directoryDirty || forceServerSync;
+                        const force = forceServerSync;
+                        directoryDirty = false; forceServerSync = false;
+                        const ids = new Set(dirtySessionIds);
+                        dirtySessionIds.clear();
+                        if (full) {
+                            await syncAllSessions({ force });
+                            if (!validSync(context)) return;
+                            if (state.currentSessionId) ids.add(state.currentSessionId);
+                            for (const task of pendingTasks.values()) ids.add(task.sessionId);
+                            for (const id of sessionSyncFailures) if (id !== "*") ids.add(id);
+                        } else {
+                            const checks = await Promise.all([...ids].map(async id => [id, await syncSessionInfo(id, { force })]));
+                            for (const [id, needsHistory] of checks) if (!needsHistory) ids.delete(id);
+                            if (!validSync(context)) return;
+                        }
+                        await Promise.all([...ids].map(id => {
+                            const session = findSession(id);
+                            if (!session) return;
+                            const visible = session.id === state.currentSessionId && session.agentId === state.currentAgentId;
+                            const running = [...pendingTasks.values()].some(t => !t.done && t.sessionId === id);
+                            if (visible || running || loadedSessions.has(id)) return syncSessionFromServer(session, { force });
+                            loadedSessions.delete(id); // off-screen history is fetched when opened, not on every remote change
+                        }));
+                    } while (serverSyncAgain && validSync(context));
+                } finally {
+                    serverSyncRunning = false;
+                    if (serverSyncAgain && wsConnected) requestServerSync(undefined, { directory: false });
+                }
+            }
+            async function syncSessionInfo(sessionId, { force = false } = {}) {
+                const context = syncContext(), mutation = sessionMutationVersions.get(sessionId) || 0;
+                const read = (sessionInfoReads.get(sessionId) || 0) + 1;
+                sessionInfoReads.set(sessionId, read);
+                const existing = findSession(sessionId);
+                try {
+                    const res = await rpcCall('session.info', { id: sessionId,
+                        ...(!force && Number.isSafeInteger(existing?.remoteHistoryVersion) ? { if_version: existing.remoteHistoryVersion } : {}) });
+                    if (!validSync(context) || sessionInfoReads.get(sessionId) !== read) return;
+                    if (mutation !== (sessionMutationVersions.get(sessionId) || 0)) { requestServerSync(sessionId); return; }
+                    sessionInfoFailures.delete(sessionId);
+                    sessionSyncFailures.delete(sessionId);
+                    refreshHistorySyncNotice();
+                    if (res.deleted) { handleSessionChanged({ session_id: sessionId, deleted: true }, { schedule: false }); return false; }
+                    if (res.not_modified) {
+                        const running = [...pendingTasks.values()].some(t => !t.done && t.sessionId === sessionId);
+                        return force || res.has_active_tasks !== false || running || !loadedSessions.has(sessionId) || existing?.historyVersion !== res.history_version;
+                    }
+                    if (!res.session) return false;
+                    const remote = res.session;
+                    const live = findSession(sessionId);
+                    const changedMessages = live && (live.messageCount !== remote.message_count || live.preview !== remote.preview);
+                    getSessionsForAgent(remote.agent_id)[remote.id] = mergeSessionInfo(remote.agent_id, remote, live);
+                    if (changedMessages && (directChat.activePeer || state.currentSessionId !== sessionId)) getSessionsForAgent(remote.agent_id)[remote.id].hasUnread = true;
+                    saveSessionState(remote.agent_id);
+                    renderSessions(); renderSessionMenu();
+                    if (state.currentSessionId === sessionId) renderChatHeader();
+                    const running = [...pendingTasks.values()].some(t => !t.done && t.sessionId === sessionId);
+                    return force || res.has_active_tasks !== false || running || !loadedSessions.has(sessionId) || live?.historyVersion !== remote.history_version;
+                } catch (e) {
+                    if (validSync(context)) { sessionInfoFailures.add(sessionId); sessionSyncFailures.add(sessionId); refreshHistorySyncNotice(); }
+                    console.warn('session metadata sync failed', e);
+                }
+            }
             async function createSessionRemote(agentId, title) {
+                const context = syncContext();
                 const s = await rpcCall('session.create', { agent_id: agentId, title });
-                getSessionsForAgent(agentId)[s.id] = {
-                    id: s.id, agentId,
-                    title: s.title,
-                    workdir: s.workdir || null,
-                    messages: [],
-                    createdAt: s.created_at,
-                    updatedAt: s.updated_at,
-                    messageCount: 0
-                };
+                if (!validSync(context)) throw Error('登录状态已改变');
+                if (!s?.id || typeof s.id !== 'string') throw Error('服务器未返回有效的会话，请重试');
+                directoryMutation++;
+                getSessionsForAgent(agentId)[s.id] = mergeSessionInfo(agentId, s, getSessionsForAgent(agentId)[s.id]);
                 loadedSessions.add(s.id);
                 saveState();
                 return s.id;
             }
-
             function mergeRemoteSession(agentId, s, prev) {
-                const existing = prev?.[s.id];
-                return {
-                    id: s.id, agentId,
-                    title: s.title,
-                    workdir: s.workdir ?? null,
-                    messages: existing?.messages || [],
-                    createdAt: s.created_at,
-                    updatedAt: s.updated_at,
-                    messageCount: s.message_count ?? 0,
-                    preview: s.preview || existing?.preview || '',
-                    pinned: existing?.pinned || false,
-                    hasUnread: existing?.hasUnread || false
-                };
+                return mergeSessionInfo(agentId, s, prev?.[s.id]);
             }
-
-            // 全量同步：所有聊天对象（agent + 群）的会话，供「消息」聚合列表使用
-            async function syncAllSessions() {
+            async function syncAllSessions({ force = false } = {}) {
                 if (!wsConnected) return;
+                const context = syncContext(), mutation = directoryMutation, read = ++directoryRead;
                 try {
-                    const res = await rpcCall('session.list', {});
+                    const res = await rpcCall('session.list', !force && directoryVersion ? { if_version: directoryVersion } : {});
+                    if (!validSync(context) || read !== directoryRead) return;
+                    if (mutation !== directoryMutation) { requestServerSync(); return; }
+                    sessionSyncFailures.delete('*');
+                    for (const id of sessionInfoFailures) sessionSyncFailures.delete(id);
+                    sessionInfoFailures.clear();
+                    if (res.version) directoryVersion = res.version;
+                    if (res.not_modified) { refreshHistorySyncNotice(); return; }
                     const next = {};
-                    (res.sessions || []).forEach(s => {
-                        if (!next[s.agent_id]) next[s.agent_id] = {};
-                        next[s.agent_id][s.id] = mergeRemoteSession(s.agent_id, s, state.sessions[s.agent_id]);
-                    });
+                    for (const s of res.sessions || []) {
+                        (next[s.agent_id] ||= {})[s.id] = mergeRemoteSession(s.agent_id, s, state.sessions[s.agent_id]);
+                    }
+                    for (const sessions of Object.values(state.sessions)) for (const s of Object.values(sessions)) {
+                        if (!next[s.agentId]?.[s.id]) {
+                            invalidateSession(s.id);
+                            loadedSessions.delete(s.id);
+                            for (const [id, task] of pendingTasks) if (task.sessionId === s.id) pendingTasks.delete(id);
+                        }
+                    }
                     state.sessions = next;
+                    if (state.currentSessionId && !getCurrentSession()) state.currentSessionId = null;
                     saveState();
                     pruneSessionCapabilities();
                     renderSessions();
                     renderSessionMenu();
-                    if (!getCurrentSession()) renderDashboard();
-                } catch (e) { console.warn('syncAllSessions failed', e); }
+                    renderChat();
+                    syncChatChrome();
+                } catch (e) {
+                    if (validSync(context)) { sessionSyncFailures.add('*'); refreshHistorySyncNotice(); }
+                    console.warn('syncAllSessions failed', e);
+                }
             }
-
-            async function syncSessions(agentId) {
+            async function syncSessions(agentId, createIfEmpty = false) {
                 if (!agentId || !wsConnected) return;
+                const context = syncContext();
                 try {
-                    const res = await rpcCall('session.list', { agent_id: agentId });
-                    const prev = state.sessions[agentId] || {};
-                    const next = {};
-                    (res.sessions || []).forEach(s => {
-                        next[s.id] = mergeRemoteSession(agentId, s, prev);
-                    });
-                    state.sessions[agentId] = next;
+                    await syncAllSessions();
+                    if (!validSync(context) || state.currentAgentId !== agentId) return;
+                    const sessions = getSessionsForAgent(agentId);
+                    if (!state.currentSessionId && !isGroupKey(agentId)) {
+                        const key = draftKey(state.user?.id, agentId, 'draft');
+                        const saved = await drafts.read(key);
+                        if (!validSync(context) || state.currentAgentId !== agentId) return;
+                        const active = composerKey === key;
+                        const text = active ? els.messageInput.value : saved.text;
+                        const files = active ? composerFiles : saved.files;
+                        if (text.trim() || files.length || conversationView()?.workdir || saved.workdir) {
+                            renderSessions(); renderSessionMenu(); renderChat(false, true);
+                            return;
+                        }
+                    }
+                    if (!state.currentSessionId || !sessions[state.currentSessionId]) {
+                        state.currentSessionId = Object.values(sessions).sort((a, b) => b.updatedAt - a.updatedAt)[0]?.id || null;
+                    }
+                    if (!state.currentSessionId && createIfEmpty) {
+                        const id = await createSessionRemote(agentId);
+                        if (!validSync(context) || state.currentAgentId !== agentId) return;
+                        state.currentSessionId = id;
+                    }
                     saveState();
-                    pruneSessionCapabilities();
-                    renderSessions();
-                    renderSessionMenu();
-                    if (state.currentAgentId !== agentId) return;
-                    if (!state.currentSessionId || !next[state.currentSessionId]) {
-                        state.currentSessionId = Object.keys(next)[0] || null;
-                    }
-                    if (!state.currentSessionId) {
-                        // 一个会话都没有：自动建一个
-                        state.currentSessionId = await createSessionRemote(agentId);
-                    }
-                    renderSessions();
-                    renderSessionMenu();
-                    renderChat(false, true);
-                    const cur = getCurrentSession();
-                    if (cur && !loadedSessions.has(cur.id)) {
-                        await loadMessages(cur);
-                        renderChat(false, true);
-                    }
+                    renderSessions(); renderSessionMenu(); renderChat(false, true);
+                    await syncSessionFromServer(getCurrentSession());
                 } catch (e) { console.warn('syncSessions failed', e); }
             }
 
             function storedChunkToLocal(c) {
-                if (c.error) return { type: 'error', text: c.error };
-                const chunk = {
-                    type: c.type || 'text',
-                    text: Array.isArray(c.content)
-                        ? c.content.map(i => i.text || '').join('')
-                        : (typeof c.content === 'string' ? c.content : '')
-                };
-                if (c.confirm_id) chunk.confirmId = c.confirm_id;
-                if (c.prompt_id) chunk.promptId = c.prompt_id;
+                const chunk = normalizeChunk(c) || { type: c.type || 'text', text: c.text || '' };
                 if (c.answered) { chunk.answered = true; chunk.answer = c.answer; }
                 if (c.cancelled) { chunk.cancelled = true; chunk.reason = c.reason; }
-                if (c.name) chunk.name = c.name;
-                if (c.arguments) chunk.arguments = c.arguments;
-                if (c.options) chunk.options = c.options;
-                if (c.block_id) chunk.blockId = c.block_id;
-                if (c.blocks) chunk.blocks = c.blocks;
                 return chunk;
+            }
+            function storedChunksToLocal(chunks) {
+                const result = [];
+                for (const raw of chunks || []) {
+                    const chunk = storedChunkToLocal(raw), last = result[result.length - 1];
+                    if (chunk.type === 'text' && last?.type === 'text') last.text = (last.text || '') + (chunk.text || '');
+                    else result.push(chunk);
+                }
+                return result;
             }
 
             function storedMessageToLocal(m) {
@@ -1439,60 +1802,143 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 if (m.role === 'user') {
                     const attachments = (c.attachments || []).map(a => ({ ...a, dataUrl: a.data }));
                     return {
-                        id: m.id, role: 'user', text: c.text || '',
+                        id: m.id, role: 'user', taskId: m.task_id, __server: true, text: c.text || '',
                         attachments: attachments.length ? attachments : undefined,
                         createdAt: m.created_at, done: true
                     };
                 }
                 return {
-                    id: m.id, role: 'assistant', agentId: m.agent_id, taskId: m.task_id,
-                    chunks: (c.chunks || []).map(storedChunkToLocal),
+                    id: m.id, role: 'assistant', agentId: m.agent_id, taskId: m.task_id, __server: true,
+                    chunks: storedChunksToLocal(c.chunks),
+                    errorText: c.error || undefined, durationMs: c.duration_ms,
                     done: true, createdAt: m.created_at
                 };
             }
 
-            // 会话对账：以服务端持久化消息为准（拿到离开页面期间完成的记录），
-            // 本地仍在流式的消息（尚未落库）合并在后；已被服务端落库的任务，
-            // 本地占位与 pendingTasks 一并清掉（离开期间已完成的收养任务在此收敛）。
-            async function syncSessionFromServer(session) {
+            async function syncSessionFromServer(session, { force = false } = {}) {
                 if (!session || !wsConnected) return;
+                const key = JSON.stringify([sessionSyncEpoch, state.user?.id, session.id]);
+                const pending = historySyncInFlight.get(key);
+                if (pending) return pending;
+                const work = loadMessages(session, undefined, { force })
+                    .catch(e => console.warn('session history sync failed', e));
+                historySyncInFlight.set(key, work);
+                try { await work; }
+                finally { if (historySyncInFlight.get(key) === work) historySyncInFlight.delete(key); }
+            }
+            async function loadMessages(session, before, { force = false } = {}) {
+                if (!session || !wsConnected) return;
+                const context = syncContext(), sessionId = session.id, agentId = session.agentId;
+                const read = (sessionReadVersions.get(sessionId) || 0) + 1;
+                sessionReadVersions.set(sessionId, read);
+                const mutation = sessionMutationVersions.get(sessionId) || 0;
+                const streamAtStart = new Map(streamVersions);
+                const cursor = before === undefined ? null : session.messages.find(m => m.__server && m.createdAt === before);
+                let res;
                 try {
-                    const res = await rpcCall('message.list', {
-                        session_id: session.id, limit: MSG_PAGE
-                    }, 30000);
-                    const serverMsgs = (res.messages || []).map(storedMessageToLocal);
-                    const serverTaskIds = new Set(serverMsgs.map(m => m.taskId).filter(Boolean));
-                    // 服务端已有最终消息的任务：本地收养条目作废
-                    for (const tid of serverTaskIds) {
-                        if (pendingTasks.has(tid)) pendingTasks.delete(tid);
+                    res = await rpcCall('message.list', { session_id: sessionId, limit: MSG_PAGE, before,
+                        ...(cursor ? { before_id: cursor.id } : {}),
+                        ...(before === undefined && !force && loadedSessions.has(sessionId) && Number.isSafeInteger(session.historyVersion)
+                            && ![...pendingTasks.values()].some(t => !t.done && t.sessionId === sessionId)
+                            ? { if_version: session.historyVersion } : {}) }, 30000);
+                } catch (e) {
+                    if (validSync(context)) { sessionSyncFailures.add(sessionId); refreshHistorySyncNotice(); }
+                    throw e;
+                }
+                const live = state.sessions[agentId]?.[sessionId];
+                if (!validSync(context) || !live || read !== sessionReadVersions.get(sessionId)) return;
+                if (mutation !== (sessionMutationVersions.get(sessionId) || 0)) {
+                    requestServerSync(sessionId);
+                    return;
+                }
+                sessionSyncFailures.delete(sessionId);
+                if (res.not_modified) { refreshHistorySyncNotice(); return; }
+                if (Number.isSafeInteger(res.history_version)) live.historyVersion = res.history_version;
+                const serverMsgs = (res.messages || []).map(storedMessageToLocal);
+                for (const message of serverMsgs) if (message.role === 'user') inFlightUserMessages.delete(message.id);
+                if (before !== undefined) {
+                    const known = new Set(live.messages.map(m => m.id));
+                    live.messages = serverMsgs.filter(m => !known.has(m.id)).concat(live.messages);
+                } else {
+                    const activeMessages = [], activeIds = new Set(), optimisticIds = new Set(), advancedIds = new Set();
+                    const finalIds = new Set(serverMsgs.filter(m => m.role === 'assistant').map(m => m.taskId));
+                    for (const message of live.messages) if (inFlightUserMessages.has(message.id) && message.taskId) optimisticIds.add(message.taskId);
+                    for (const [taskId, task] of pendingTasks) {
+                        if (task.sessionId !== sessionId || task.agentId !== agentId) continue;
+                        if ((streamVersions.get(taskId) || 0) !== (streamAtStart.get(taskId) || 0)) advancedIds.add(taskId);
+                        if (!task.accepted && !task.recovered && !task.adopted) optimisticIds.add(taskId);
                     }
-                    const streaming = (session.messages || []).filter(m => {
-                        if (m.role !== 'assistant') return false;
-                        if (serverTaskIds.has(m.taskId)) return false; // 已被服务端版本替代
-                        const t = pendingTasks.get(m.taskId);
-                        return t && !t.done && t.messageId === m.id;
+                    // 新网关提供完整活动任务快照；旧网关兼容时只保留已知本地任务。
+                    const authoritativeTasks = Array.isArray(res.active_tasks);
+                    for (const remote of res.active_tasks || []) {
+                        const taskId = remote.task_id;
+                        if (finalIds.has(taskId)) continue;
+                        activeIds.add(taskId);
+                        const existing = live.messages.find(m => m.role === 'assistant' && m.taskId === taskId);
+                        const message = {
+                            id: existing?.id || ('task-' + taskId), role: 'assistant', taskId,
+                            agentId: remote.agent_id, groupId: remote.group_id || null,
+                            delegated: !!remote.parent_task_id,
+                            chunks: storedChunksToLocal(remote.content?.chunks),
+                            done: false, createdAt: remote.created_at
+                        };
+                        activeMessages.push(message);
+                        const previous = pendingTasks.get(taskId);
+                        pendingTasks.set(taskId, {
+                            ...previous, taskId, messageId: message.id, agentId, sessionId,
+                            groupId: remote.group_id || null,
+                            baseTaskId: remote.group_id ? taskId.replace(/(?:#.*|:.*)$/, '') : undefined,
+                            done: false, accepted: true, recovered: true,
+                            startTime: remote.created_at, lastActivity: Date.now(),
+                            waitingForInput: advancedIds.has(taskId) ? !!previous?.waitingForInput : remote.status === 'waiting'
+                        });
+                    }
+                    if (!authoritativeTasks) {
+                        for (const task of pendingTasks.values()) if (task.sessionId === sessionId && !task.done) activeIds.add(task.taskId);
+                    }
+                    live.messages = reconcileHistory(live.messages, serverMsgs, {
+                        activeMessages, total: res.total, activeTaskIds: activeIds,
+                        optimisticTaskIds: optimisticIds, advancedTaskIds: advancedIds
                     });
-                    session.messages = serverMsgs.concat(streaming).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-                    session.messageCount = res.total;
-                    loadedSessions.add(session.id);
-                    saveSessionState(session.agentId);
-                    if (session.id === state.currentSessionId) {
-                        renderChat();
-                        renderChatHeader();
-                        syncChatChrome();
+                    for (const [taskId, task] of pendingTasks) {
+                        if (task.sessionId !== sessionId || task.agentId !== agentId) continue;
+                        if (finalIds.has(taskId) || (authoritativeTasks && !activeIds.has(taskId) && !optimisticIds.has(taskId) && !advancedIds.has(taskId))) {
+                            pendingTasks.delete(taskId);
+                            for (const [id, tid] of pendingRequests) if (tid === taskId) pendingRequests.delete(id);
+                        }
                     }
-                } catch (e) { /* 会话可能已删除或离线，静默 */ }
+                }
+                live.messageCount = res.total;
+                loadedSessions.add(sessionId);
+                refreshSessionPreview(live);
+                saveSessionState(agentId);
+                renderSessions();
+                if (state.currentSessionId === sessionId && state.currentAgentId === agentId) {
+                    renderChat(); renderChatHeader();
+                }
+                syncChatChrome();
             }
 
-            async function loadMessages(session, before) {
-                const res = await rpcCall('message.list', {
-                    session_id: session.id, limit: MSG_PAGE, before
-                }, 30000);
-                const msgs = (res.messages || []).map(storedMessageToLocal);
-                session.messageCount = res.total;
-                session.messages = before ? msgs.concat(session.messages) : msgs;
-                loadedSessions.add(session.id);
-                saveSessionState(session.agentId);
+            function handleSessionChanged(params, { schedule = true } = {}) {
+                const id = params?.session_id;
+                if (!id) return;
+                directoryMutation++;
+                const session = findSession(id);
+                if (params.deleted || params.messages_cleared) {
+                    invalidateSession(id);
+                    if (session) {
+                        session.messages = []; session.messageCount = 0; session.preview = '';
+                        loadedSessions.delete(id);
+                        for (const [tid, task] of pendingTasks) if (task.sessionId === id) pendingTasks.delete(tid);
+                        if (params.deleted) {
+                            dropSessionCapabilities(session.agentId, id);
+                            delete state.sessions[session.agentId][id];
+                            if (state.currentSessionId === id) state.currentSessionId = null;
+                        }
+                        saveState(); renderSessions(); renderSessionMenu(); renderChat(); syncChatChrome();
+                    }
+                }
+                if (schedule) requestServerSync(id);
             }
 
             function autoTitle(text) {
@@ -1502,15 +1948,21 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
 
             function updateInputState() {
                 syncComposer();
-                const hasSession = !!getCurrentSession();
+                const hasSession = !!conversationView();
+                const group = groupFromKey(state.currentAgentId);
+                const targetOnline = group
+                    ? group.agentIds.some(id => state.agents[id]?.online)
+                    : !!state.agents[state.currentAgentId]?.online;
                 els.messageInput.disabled = !hasSession || draftLoading || sending;
                 const readingFiles = readingAttachments.has(composerKey);
                 els.attachBtn.disabled = !hasSession || draftLoading || sending || readingFiles;
-                els.sendBtn.disabled = !hasSession || !wsConnected || draftLoading || sending || readingFiles ||
+                els.sendBtn.disabled = !hasSession || !targetOnline || !wsConnected || draftLoading || sending || readingFiles ||
                     (!els.messageInput.value.trim() && composerFiles.length === 0);
                 els.stopBtn.disabled = !hasActiveTask();
+                els.stopBtn.hidden = !hasActiveTask();
+                renderAgentAvailability();
                 if (!hasSession) {
-                    els.messageInput.placeholder = '先在左侧选择一个智能体';
+                    els.messageInput.placeholder = workspaceView === 'home' ? '先在上方选择要交给的智能体' : '先在左侧选择一个智能体';
                     els.inputHint.textContent = '支持粘贴或拖入图片、文件';
                 } else if (!wsConnected) {
                     els.messageInput.placeholder = '可以继续编辑，连接恢复后发送';
@@ -1526,8 +1978,8 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                         els.inputHint.textContent = '@成员 触发回复 · 支持粘贴或拖入图片、文件';
                     }
                 } else if (state.agents[state.currentAgentId] && !state.agents[state.currentAgentId].online) {
-                    els.messageInput.placeholder = '智能体 离线，上线后才能发送…';
-                    els.inputHint.textContent = '当前 智能体 不在线 · 上线后将自动恢复';
+                    els.messageInput.placeholder = '继续编辑草稿…';
+                    els.inputHint.textContent = '草稿保留在本机，智能体上线后手动发送';
                 } else {
                     els.messageInput.placeholder = state.settings.sendWith === 'cmd-enter'
                         ? '输入消息，⌘Enter 发送，Enter 换行'
@@ -1535,7 +1987,21 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     els.inputHint.textContent = state.settings.sendWith === 'cmd-enter'
                         ? '⌘Enter 发送 / Enter 换行 / 支持粘贴或拖入图片、文件'
                         : 'Enter 发送 / Shift+Enter 换行 / 支持粘贴或拖入图片、文件';
+                    if (window.innerWidth <= 768) {
+                        els.messageInput.placeholder = '输入消息…';
+                        els.inputHint.textContent = '点击发送 · 可添加图片或文件';
+                    }
                 }
+            }
+
+            function renderAgentAvailability() {
+                const banner = document.getElementById('agentAvailability');
+                const agent = state.agents[state.currentAgentId];
+                banner.hidden = workspaceView === 'home' || !conversationView() || !agent || agent.online;
+                if (banner.hidden) return;
+                const lastSeen = agent.lastHeartbeat ? '，最后在线 ' + relativeTime(agent.lastHeartbeat) : '';
+                document.getElementById('agentAvailabilityText').textContent = agentDisplayName(agent) +
+                    ' 已离线' + lastSeen + '。可以继续编辑草稿，智能体上线后再发送。';
             }
 
             function hasActiveTask() {
@@ -1562,7 +2028,8 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 }
                 updateInputState();
                 renderTaskStatus();
-                if (!getCurrentSession()) renderDashboard();
+                refreshHistorySyncNotice();
+                if (workspaceView === 'home' || drawerAgentId) scheduleTeamRender();
                 persistPendingTasks();
             }
 
@@ -1587,7 +2054,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 if (!session) return;
                 if (task) {
                     const duration = task.startTime ? ' · ' + formatDuration(Date.now() - task.startTime) : '';
-                    label.textContent = (waiting ? '等待你确认' : '正在执行') + duration +
+                    label.textContent = (task.cancelling ? '正在停止' : waiting ? '等待你确认' : task.recovered && !wsConnected ? '等待同步任务状态' : '正在执行') + duration +
                         (tasks.length > 1 ? ' · ' + tasks.length + ' 个任务进行中' : '') +
                         (!waiting && typeof task.lastPercentage === 'number' ? ' · ' + Math.round(task.lastPercentage) + '%' : '');
                 } else {
@@ -1601,41 +2068,38 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             // 任务刷新恢复：任务归会话不归连接——网关按 owner 广播进度、
             // 结束才落库，与页面在不在线无关。刷新/退出后重新收养任务：
             // 重连续流；断线窗口丢的 chunk 由任务结束后的会话同步补全。
+            function pendingTaskStorageKey() { return 'ywm-pending-tasks:' + encodeURIComponent(state.user?.id || ''); }
             function persistPendingTasks() {
+                if (!state.user?.id) return;
                 try {
-                    const arr = [];
-                    for (const [_, t] of pendingTasks) {
-                        if (t.done) continue;
-                        arr.push({
-                            taskId: t.taskId, messageId: t.messageId,
-                            agentId: t.agentId, sessionId: t.sessionId
-                        });
-                    }
-                    localStorage.setItem('ywm-pending-tasks', JSON.stringify(arr));
+                    const tasks = [...pendingTasks.values()].filter(t => !t.done).map(t => ({
+                        taskId: t.taskId, messageId: t.messageId, agentId: t.agentId, sessionId: t.sessionId,
+                        groupId: t.groupId, baseTaskId: t.baseTaskId, waitingForInput: !!t.waitingForInput,
+                        startTime: t.startTime, lastPercentage: t.lastPercentage, accepted: t.accepted
+                    }));
+                    localStorage.setItem(pendingTaskStorageKey(), JSON.stringify(tasks));
                 } catch {}
             }
-
-            let lastDisconnectAt = 0; // 最近一次 WS 断开时间：期间在跑的任务完成后要向服务端对账
+            let lastDisconnectAt = 0;
             function recoverPendingTasks() {
                 let saved = [];
-                try { saved = JSON.parse(localStorage.getItem('ywm-pending-tasks') || '[]'); } catch {}
-                localStorage.removeItem('ywm-pending-tasks');
-                if (!saved.length) return;
-                let adopted = 0;
-                for (const t of saved) {
-                    const session = state.sessions[t.agentId]?.[t.sessionId];
-                    if (!session) continue;
-                    const msg = session.messages.find(m => m.id === t.messageId);
-                    if (!msg || msg.done) continue;
-                    pendingTasks.set(t.taskId, {
-                        taskId: t.taskId, messageId: t.messageId,
-                        agentId: t.agentId, sessionId: t.sessionId,
-                        done: false, recovered: true,
-                        startTime: Date.now(), lastActivity: Date.now()
-                    });
-                    adopted++;
+                try { saved = JSON.parse(localStorage.getItem(pendingTaskStorageKey()) || '[]'); } catch {}
+                const entries = new Map(saved.map(t => [t.taskId, t]));
+                for (const [agentId, sessions] of Object.entries(state.sessions)) for (const session of Object.values(sessions)) {
+                    for (const message of session.messages) {
+                        if (message.role !== 'assistant' || !message.taskId || message.done) continue;
+                        const previous = entries.get(message.taskId);
+                        const groupId = previous?.groupId || (agentId.startsWith('group:') ? agentId.slice(6) : null);
+                        pendingTasks.set(message.taskId, {
+                            ...previous, taskId: message.taskId, messageId: message.id, agentId, sessionId: session.id,
+                            groupId, baseTaskId: previous?.baseTaskId || (groupId ? message.taskId.replace(/(?:#.*|:.*)$/, '') : undefined),
+                            done: false, recovered: true, accepted: true,
+                            startTime: previous?.startTime || message.createdAt || Date.now(), lastActivity: Date.now(),
+                            waitingForInput: previous?.waitingForInput || (message.chunks || []).some(c =>
+                                ['confirm_required', 'prompt_required', 'block_required'].includes(c.type) && !c.answered && !c.cancelled)
+                        });
+                    }
                 }
-                if (adopted) syncChatChrome();
             }
 
             // 断线兜底：只失败等 RPC / 等 ack 的请求。任务不判死——网关侧任务
@@ -1698,7 +2162,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 if (ids.length === 0) {
                     els.agentList.innerHTML =
                         '<div class="empty-hint">暂无智能体，接入后会显示在这里</div>' +
-                        '<button class="empty-action" id="agentEmptyGo">前往个人中心接入 智能体</button>';
+                        '<button class="empty-action" id="agentEmptyGo">前往个人中心接入智能体</button>';
                     // 手机新标签(保住聊天页不重载);电脑同页跳转
                     document.getElementById('agentEmptyGo').onclick = () => {
                         if (window.innerWidth <= 768) window.open('/admin', '_blank');
@@ -1715,16 +2179,18 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     const unread = targetUnreadCount(id);
                     let html = '<div class="agent-card-top">' +
                         '<span class="card-avatar-wrap">' +
-                        '<span class="agent-avatar" style="background:' + avatarColor(a.name || id) + '">' +
+                        '<span class="agent-avatar is-character">' +
                             agentAvatarInner(a) + '</span>' +
                         (unread ? '<span class="target-unread">' + (unread > 99 ? '99+' : unread) + '</span>' : '') +
                         '</span>' +
-                        '<span class="agent-name" title="' + escapeAttr(agentDisplayName(a)) + '">' + escapeHtml(agentDisplayName(a)) + '</span>' +
+                        '<span class="agent-name" title="' + escapeAttr(agentDisplayName(a)) + '">' + escapeHtml(agentDisplayName(a)) + '</span>' + identityForAgent(a) +
                         '<button class="icon-btn agent-info-btn" title="查看详情">' + ICONS.info + '</button>' +
                         '<span class="status-dot ' + statusClass + '" title="' +
                             (a.online ? (a.busy ? '忙碌' : '在线') : '离线') + '"></span></div>';
                     const displayName = agentDisplayName(a);
-                    if (a.nickname && a.nickname.trim() && a.name && a.name !== id) {
+                    if (a.digital) {
+                        html += '<div class="agent-id">' + escapeHtml(employeeDescription(a.digital)) + '</div>';
+                    } else if (a.nickname && a.nickname.trim() && a.name && a.name !== id) {
                         html += '<div class="agent-id">' + escapeHtml(a.name) + ' · ' + escapeHtml(id) + '</div>';
                     } else if (a.nickname && a.nickname.trim()) {
                         html += '<div class="agent-id">' + escapeHtml(id) + '</div>';
@@ -1733,9 +2199,10 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     }
 
                     const statusText = a.online ? (a.busy ? '忙碌' : '在线') : '离线';
-                    let meta = '<div class="agent-meta"><span class="agent-status-text ' + statusClass + '">' + statusText + '</span>';
-                    if (a.online && a.lastHeartbeat) {
-                        meta += '<span class="agent-heartbeat"><span class="ah-icon">' + ICONS.clock + '</span>' + relativeTime(a.lastHeartbeat) + '</span>';
+                    let meta = '<div class="agent-meta">' + agentBrandHtml(a) + '<span class="agent-status-text ' + statusClass + '">' + statusText + '</span>';
+                    if (a.lastHeartbeat) {
+                        meta += '<span class="agent-heartbeat"><span class="ah-icon">' + ICONS.clock + '</span>' +
+                            (a.online ? '' : '最后在线 ') + relativeTime(a.lastHeartbeat) + '</span>';
                     }
                     html += meta + '</div>';
 
@@ -1819,7 +2286,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 if (groups.length === 0) {
                     const btn = document.createElement('button');
                     btn.className = 'empty-action';
-                    btn.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" width="14" height="14"><path d="M8 3v10M3 8h10"/></svg> 新建群组（多 智能体 沟通）';
+                    btn.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" width="14" height="14"><path d="M8 3v10M3 8h10"/></svg> 新建群组（多智能体沟通）';
                     btn.onclick = () => openGroupModal(null);
                     els.groupList.appendChild(btn);
                     return;
@@ -1845,10 +2312,10 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                         '<div class="agent-meta"><span class="agent-status-text ' + (online > 0 ? 'online' : 'offline') + '">' +
                             online + ' / ' + g.agentIds.length + ' 在线</span>' +
                             (g.managerAgentId
-                                ? '<span title="管理者 agent：@它 可调度群内其他 agent" style="color:var(--warning)">★ ' + escapeHtml(groupMemberName(g.managerAgentId)) + '</span>'
+                                ? '<span title="管理者 agent：@它 可调度群内其他 agent" style="color:var(--warning-text)">★ ' + escapeHtml(groupMemberName(g.managerAgentId)) + '</span>'
                                 : '') +
                             ((g.delegateAgentIds || []).length > 0
-                                ? '<span title="授权成员：与管理者一样可调度群内其他 智能体">⚑ ' + (g.delegateAgentIds.length) + ' 授权</span>'
+                                ? '<span title="授权成员：与管理者一样可调度群内其他智能体">⚑ ' + (g.delegateAgentIds.length) + ' 授权</span>'
                                 : '') + '</div>' +
                         '<div class="chip-row">' + g.agentIds.slice(0, 5).map(id =>
                             '<span class="chip' + (state.agents[id]?.online ? '' : ' chip-off') + '" title="' + escapeAttr(id) + '">' +
@@ -1869,10 +2336,10 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             /* 建群/编辑群弹窗：groupEditing 为 null 时是新建，否则为正在编辑的群 */
             let groupEditing = null;
             function openGroupModal(group) {
-                const agents = Object.values(state.agents);
+                const agents = Object.values(state.agents).filter(a => !a.digital);
                 if (group && !group.agentIds) group = null; // 防御：非 group 对象（如事件）按新建处理
                 if (!group && agents.length < 1) {
-                    showToast('暂无可用 智能体，先接入至少一个', 'warning');
+                    showToast('暂无可用智能体，先接入至少一个', 'warning');
                     return;
                 }
                 groupEditing = group || null;
@@ -1883,8 +2350,8 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     '<label style="display:flex;align-items:center;gap:8px;padding:6px 4px;cursor:pointer">' +
                         '<input type="checkbox" value="' + escapeAttr(a.id) + '"' +
                             (group && group.agentIds.includes(a.id) ? ' checked' : '') + '>' +
-                        '<span class="agent-avatar" style="width:22px;height:22px;background:' + avatarColor(a.name || a.id) + ';font-size:11px">' +
-                            escapeHtml((a.name || a.id)[0]) + '</span>' +
+                        '<span class="agent-avatar is-character" style="width:24px;height:24px">' +
+                            agentAvatarInner(a, { size: 24 }) + '</span>' +
                         '<span>' + escapeHtml(agentDisplayName(a)) + '</span>' +
                         '<span style="flex:1"></span>' +
                         '<span class="agent-status-text ' + (a.online ? 'online' : 'offline') + '" style="font-size:12px">' + (a.online ? '在线' : '离线') + '</span>' +
@@ -1940,7 +2407,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 const name = els.groupNameInput.value.trim();
                 const agentIds = [...els.groupMemberList.querySelectorAll('input:checked')].map(i => i.value);
                 if (!name) { showToast('请输入群组名称', 'warning'); return; }
-                if (agentIds.length === 0) { showToast('请至少勾选一个 智能体', 'warning'); return; }
+                if (agentIds.length === 0) { showToast('请至少勾选一个智能体', 'warning'); return; }
                 // 保存中禁用按钮：编辑路径是串行多条 RPC，双击会建出重复群
                 if (els.groupCreate.disabled) return;
                 els.groupCreate.disabled = true;
@@ -2015,7 +2482,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             function updateRailUnreadBadge() {
                 const badge = els.railUnreadBadge;
                 if (!badge) return;
-                let n = 0;
+                let n = directChat.totalUnread || 0;
                 Object.values(state.sessions).forEach(byAgent =>
                     Object.values(byAgent).forEach(s => { if (s.hasUnread) n++; }));
                 badge.textContent = n > 99 ? '99+' : String(n);
@@ -2044,8 +2511,8 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 const a = state.agents[key];
                 const cls = a?.online ? (a.busy ? 'busy' : 'online') : 'offline';
                 return '<span class="target-avatar-wrap" title="' + (a?.online ? (a.busy ? '忙碌' : '在线') : '离线') + '">' +
-                    '<span class="agent-avatar" style="background:' + avatarColor(a?.name || key) + '">' +
-                    agentAvatarInner(a) + '</span>' +
+                    '<span class="agent-avatar is-character">' +
+                    agentAvatarInner(a, { size: 32, agentId: key }) + '</span>' +
                     '<span class="status-dot target-status-dot ' + cls + '"></span></span>';
             }
 
@@ -2063,14 +2530,23 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
 
             function renderSessions() {
                 updateRailUnreadBadge();
+                document.getElementById('inboxFilter').querySelectorAll('button').forEach(el =>
+                    el.setAttribute('aria-pressed', String(el.dataset.inbox === inboxKind)));
                 // 重命名输入进行中直接跳过：整列表重建会把输入框换掉、用户输入丢失；
                 // 输入失焦/回车提交时 finish() 会重渲染，列表不会一直停留在旧态
                 if (els.sessionList.querySelector('.session-rename-input') ||
                     els.sessionMenuList.querySelector('.session-rename-input')) return;
                 els.sessionList.innerHTML = '';
                 const targets = [];
+                const peers = inboxKind === 'all' || inboxKind === 'human' ? directChat.conversations.filter(item => {
+                    const person = people.human(item.peer_id);
+                    return (!people.ready || person) && (!sessionQuery || (person && matchesPerson(person, sessionQuery)) ||
+                        item.preview?.toLowerCase().includes(sessionQuery.toLowerCase()));
+                }) : [];
                 Object.keys(state.sessions).forEach(key => {
                     if (isGroupKey(key) && !groupFromKey(key)) return; // 已解散的群不在列表展示
+                    const kind = isGroupKey(key) ? 'group' : !state.agents[key] ? 'unavailable' : state.agents[key].digital ? 'digital' : 'private';
+                    if (inboxKind !== 'all' && inboxKind !== kind) return;
                     const list = Object.values(state.sessions[key] || {});
                     if (!list.length) return;
                     targets.push({ key, sessions: list });
@@ -2084,30 +2560,54 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                         const hay = (s.title + ' ' + targetDisplayName(t.key) + ' ' + (s.preview || '')).toLowerCase();
                         if (hay.includes(q)) hits.push({ key: t.key, session: s });
                     }));
-                    hits.sort((a, b) => b.session.updatedAt - a.session.updatedAt);
+                    for (const peer of peers) hits.push({ peer });
+                    hits.sort((a, b) => (b.peer?.updated_at ?? b.session.updatedAt) - (a.peer?.updated_at ?? a.session.updatedAt));
                     if (!hits.length) {
                         els.sessionList.innerHTML = '<div class="empty-hint">没有匹配的会话</div>';
                         return;
                     }
-                    hits.forEach(h => els.sessionList.appendChild(renderTargetSessionRow(h.key, h.session)));
+                    hits.forEach(h => els.sessionList.appendChild(h.peer ? renderDirectRow(h.peer) : renderTargetSessionRow(h.key, h.session)));
                     return;
                 }
 
-                targets.sort((a, b) => latestOf(b.sessions).updatedAt - latestOf(a.sessions).updatedAt);
+                for (const peer of peers) targets.push({ peer });
+                const recent = row => row.peer?.updated_at ?? latestOf(row.sessions).updatedAt;
+                targets.sort((a, b) => recent(b) - recent(a));
                 if (!targets.length) {
                     const btn = document.createElement('button');
                     btn.className = 'empty-action';
-                    btn.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" width="14" height="14"><path d="M8 3v10M3 8h10"/></svg> 选择一个智能体 开始对话';
-                    btn.onclick = () => switchSidebarSection('agents');
+                    btn.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" width="14" height="14"><path d="M8 3v10M3 8h10"/></svg> 选择一个智能体开始对话';
+                    if (inboxKind !== 'private') btn.textContent = '从通讯录发起对话';
+                    btn.onclick = () => switchSidebarSection(inboxKind === 'private' ? 'agents' : 'directory');
                     els.sessionList.appendChild(btn);
                     return;
                 }
                 targets.forEach(t => {
+                    if (t.peer) { els.sessionList.appendChild(renderDirectRow(t.peer)); return; }
                     els.sessionList.appendChild(renderTargetRow(t.key, latestOf(t.sessions)));
                     // 只剩 1 条会话时箭头已隐藏，展开标记若残留会留下一个收不起来的列表
                     if (Object.keys(state.sessions[t.key] || {}).length <= 1) expandedTargets.delete(t.key);
                     if (expandedTargets.has(t.key)) els.sessionList.appendChild(renderTargetSessions(t.key));
                 });
+            }
+
+            function employeeDescription(entry) {
+                return [entry.department, entry.position, entry.employee_id].filter(Boolean).join(' · ');
+            }
+
+            function renderDirectRow(peer) {
+                const person = people.human(peer.peer_id);
+                const name = person?.display_name || peer.peer_id;
+                const item = document.createElement('button');
+                item.type = 'button';
+                item.className = 'target-row direct-row' + (peer.peer_id === directChat.activePeer ? ' active' : '');
+                item.innerHTML = '<span class="people-avatar is-human" aria-hidden="true">' + escapeHtml(humanInitials(name)) + '</span>' +
+                    '<span class="session-body"><span class="identity-title"><strong>' + escapeHtml(name) + '</strong>' + identityBadge('human') + '</span>' +
+                    '<span class="session-preview">' + escapeHtml(peer.preview || '') + '</span>' +
+                    '<span class="session-meta">' + relativeTime(peer.updated_at) + '</span></span>' +
+                    (peer.unread_count ? '<span class="target-unread">' + Math.min(99, peer.unread_count) + (peer.unread_count > 99 ? '+' : '') + '</span>' : '');
+                item.addEventListener('click', () => openColleague(peer.peer_id));
+                return item;
             }
 
             // 展开的对象行下挂会话列表（置顶优先，操作按钮 hover 出现）
@@ -2128,7 +2628,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
 
             function renderTargetRow(key, latest) {
                 const item = document.createElement('div');
-                item.className = 'target-row' + (key === state.currentAgentId ? ' active' : '');
+                item.className = 'target-row' + (!directChat.activePeer && workspaceView === 'chat' && key === state.currentAgentId ? ' active' : '');
                 const unread = targetUnreadCount(key);
                 const expanded = expandedTargets.has(key);
                 const multi = Object.keys(state.sessions[key] || {}).length > 1;
@@ -2144,7 +2644,8 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 item.innerHTML =
                     targetAvatarHtml(key) +
                     '<div class="session-body">' +
-                        '<div class="session-title">' + escapeHtml(targetDisplayName(key)) + '</div>' +
+                        '<div class="identity-title"><strong>' + escapeHtml(targetDisplayName(key)) + '</strong>' +
+                        (isGroupKey(key) ? '' : identityForAgent(state.agents[key])) + '</div>' +
                         (latest.preview ? '<div class="session-preview">' + escapeHtml(latest.preview) + '</div>' : '') +
                         '<div class="session-meta">' + meta + '</div>' +
                     '</div>' +
@@ -2172,7 +2673,8 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 item.innerHTML =
                     targetAvatarHtml(key) +
                     '<div class="session-body">' +
-                        '<div class="session-title">' + escapeHtml(s.title) + '</div>' +
+                        '<div class="identity-title"><strong>' + escapeHtml(s.title) + '</strong>' +
+                        (isGroupKey(key) ? '' : identityForAgent(state.agents[key])) + '</div>' +
                         '<div class="session-meta">' + escapeHtml(targetDisplayName(key)) + ' · ' + relativeTime(s.updatedAt) +
                             ' · ' + (s.messageCount ?? 0) + ' 条</div>' +
                     '</div>';
@@ -2246,6 +2748,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 if (!els.sessionMenuList) return;
                 els.sessionMenuList.innerHTML = '';
                 if (!state.currentAgentId) return;
+                els.sessionMenuNew.textContent = hasUnsentDraft() ? '继续未发送草稿（本机）' : '新建会话';
                 let list = Object.values(getSessionsForAgent(state.currentAgentId)).sort((a, b) => {
                     if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
                     return b.updatedAt - a.updatedAt;
@@ -2264,7 +2767,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             function toggleSessionMenu(open) {
                 if (!els.sessionMenu) return;
                 const willOpen = open ?? !els.sessionMenu.classList.contains('open');
-                if (willOpen && !getCurrentSession()) return;
+                if (willOpen && !conversationView()) return;
                 els.sessionMenu.classList.toggle('open', willOpen);
                 els.sessionMenuBtn.classList.toggle('active', willOpen);
                 if (willOpen) {
@@ -2278,9 +2781,10 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             /* ---------- 会话工作目录（metadata.workdir） ---------- */
 
             function openWorkdirModal() {
-                const session = getCurrentSession();
+                if (state.agents[state.currentAgentId]?.digital) return;
+                const session = conversationView();
                 if (!session) return;
-                els.workdirInput.value = session.workdir || '';
+                els.workdirInput.value = session.pendingWorkdir ?? session.workdir ?? '';
                 const lockHint = document.getElementById('workdirLockHint');
                 if (lockHint) {
                     // C4：首个任务后目录锁定，提示保存将新建会话
@@ -2293,12 +2797,22 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
 
             function closeWorkdirModal() {
                 els.workdirOverlay.classList.remove('open');
+                setTimeout(() => document.getElementById(workspaceView === 'home' ? 'homeWorkdirBtn' : 'workdirChip')?.focus(), 0);
             }
 
             async function saveSessionWorkdir(clear) {
-                const session = getCurrentSession();
+                const session = conversationView();
                 if (!session) return;
                 const workdir = clear ? '' : els.workdirInput.value.trim();
+                if (session.isDraft) {
+                    session.workdir = workdir || null;
+                    saveComposer();
+                    closeWorkdirModal();
+                    renderChatHeader();
+                    if (workspaceView === 'home') scheduleTeamRender();
+                    showToast(workdir ? '首条消息将使用目录：' + workdir : '已清除草稿目录', 'success');
+                    return;
+                }
                 // C4：首个任务发出后 workdir 与会话绑定——不再修改当前会话，换目录自动新建会话并切换
                 const bound = (session.messageCount ?? session.messages.length) > 0;
                 const changed = (workdir || null) !== (session.workdir || null);
@@ -2314,6 +2828,8 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     return;
                 }
                 session.workdir = workdir || null;
+                delete session.pendingWorkdir;
+                saveSessionState(session.agentId);
                 closeWorkdirModal();
                 renderChatHeader();
                 showToast(workdir ? '工作目录已绑定：' + workdir : '已清除工作目录绑定', 'success');
@@ -2499,7 +3015,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     const res = await rpcCall('run.list', { session_id: session.id, limit: 200 }, 30000);
                     runs = res.runs || [];
                 } catch (e) {
-                    els.runsList.innerHTML = '<p style="color:var(--danger);font-size:13px;padding:8px 4px">加载失败：' +
+                    els.runsList.innerHTML = '<p style="color:var(--danger-text);font-size:13px;padding:8px 4px">加载失败：' +
                         escapeHtml(e.message || String(e)) + '</p>';
                     return;
                 }
@@ -2617,10 +3133,13 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             }
 
             function workdirChipHtml(session) {
-                if (session.workdir) {
-                    return '<span class="chip chip-workdir" id="workdirChip" title="会话工作目录，点击修改：' + escapeAttr(session.workdir) + '">📂 <span class="cw-path">' + escapeHtml(session.workdir) + '</span></span>';
-                }
-                return '<span class="chip chip-workdir" id="workdirChip" style="color:var(--text-tertiary)" title="绑定会话工作目录（智能体 在该目录下干活）">📂 目录</span>';
+                if (state.agents[session.agentId]?.digital) return '';
+                const workdir = session.pendingWorkdir || session.workdir;
+                const icon = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor"><path d="M2 4h4l1.5 1.5H14v7H2z"/></svg>';
+                return '<button type="button" class="chip chip-workdir" id="workdirChip" title="' +
+                    escapeAttr(workdir ? '工作目录，点击修改：' + workdir : '选择智能体的工作目录') + '">' + icon +
+                    '<span class="cw-path">' + escapeHtml(workdir || '工作目录') + '</span>' +
+                    (session.pendingWorkdir ? ' · 待绑定' : '') + '</button>';
             }
 
             function bindWorkdirChip() {
@@ -2636,20 +3155,20 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 input.focus();
                 input.select();
                 let finished = false;
-                const finish = (save) => {
+                const finish = async (save) => {
                     if (finished) return;
                     finished = true;
-                    const v = input.value.trim();
-                    if (save && v) {
-                        session.title = v;
-                        session.updatedAt = Date.now();
-                        saveState();
-                        rpcCall('session.rename', { id: session.id, title: v })
-                            .catch(e => showToast('重命名同步失败：' + e.message, 'warning'));
+                    const title = input.value.trim(), context = syncContext();
+                    if (save && title && title !== session.title) {
+                        try {
+                            await rpcCall('session.rename', { id: session.id, title });
+                            const live = findSession(session.id);
+                            if (validSync(context) && live) {
+                                directoryMutation++; live.title = title; saveState(); requestServerSync(session.id);
+                            }
+                        } catch (e) { showToast('重命名失败：' + e.message, 'error'); }
                     }
-                    renderSessions();
-                    renderChatHeader();
-                    renderSessionMenu();
+                    renderSessions(); renderChatHeader(); renderSessionMenu();
                 };
                 input.addEventListener('keydown', (e) => {
                     if (e.key === 'Enter') finish(true);
@@ -2661,14 +3180,18 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             }
 
             async function deleteSession(session) {
+                const context = syncContext();
                 const ok = await confirmModal('删除会话', '确定删除会话「' + session.title + '」？该操作不可恢复。', '删除');
-                if (!ok) return;
+                if (!ok || !validSync(context)) return;
                 try {
                     await rpcCall('session.delete', { id: session.id });
                 } catch (e) {
                     showToast('删除失败：' + e.message, 'error');
                     return;
                 }
+                if (!validSync(context)) return;
+                directoryMutation++;
+                invalidateSession(session.id);
                 loadedSessions.delete(session.id);
                 const removedDraft = draftKey(state.user?.id, session.agentId, session.id);
                 if (composerKey === removedDraft) {
@@ -2679,7 +3202,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 }
                 drafts.delete(removedDraft);
                 dropSessionCapabilities(session.agentId, session.id);
-                delete state.sessions[session.agentId][session.id];
+                if (state.sessions[session.agentId]) delete state.sessions[session.agentId][session.id];
                 if (state.currentSessionId === session.id) {
                     const remaining = Object.values(state.sessions[session.agentId] || {})
                         .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -2707,10 +3230,14 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             }
 
             function renderChatHeader() {
-                const session = getCurrentSession();
+                const session = workspaceView === 'chat' ? conversationView() : null;
+                document.getElementById('chatIdentity').innerHTML = session && !isGroupKey(session.agentId) ? identityForAgent(state.agents[session.agentId]) : '';
+                document.getElementById('newChatBtn').textContent = hasUnsentDraft() ? '继续未发送草稿' : '新建会话';
                 document.getElementById('chatActionsMenu').hidden = !session;
+                document.getElementById('discardDraftBtn').hidden = !hasUnsentDraft();
+                for (const id of ['exportChatBtn', 'clearChatBtn', 'deleteSessionBtn']) document.getElementById(id).hidden = !session || session.isDraft;
                 document.getElementById('agentDetailsBtn').hidden = !session || isGroupKey(session.agentId);
-                els.searchChatBtn.disabled = !session;
+                els.searchChatBtn.disabled = !session || session.isDraft;
                 if (els.sessionMenuBtn) {
                     els.sessionMenuBtn.style.display = session ? '' : 'none';
                 }
@@ -2718,18 +3245,19 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 els.chatTitle.onclick = null;
                 els.chatTitle.title = '';
                 if (!session) {
-                    els.chatTitle.textContent = '选择一个智能体 开始对话';
+                    els.chatTitle.textContent = workspaceView === 'home' ? '工作台' : '选择一个智能体开始对话';
                     els.chatSubtitle.textContent = '';
                     els.headerChips.innerHTML = '';
                     setChatStatusDot(null);
                     return;
                 }
-                const countText = (session.messageCount ?? session.messages.length) + ' 条';
+                const countText = session.isDraft ? '发送首条消息后建立会话' : (session.messageCount ?? session.messages.length) + ' 条';
                 const group = groupFromKey(session.agentId);
                 if (group) {
                     els.chatTitle.textContent = group.name;
                     els.chatSubtitle.textContent = session.title + ' · ' + countText;
                     els.typingAvatar.textContent = (group.name || '群')[0];
+                    els.typingAvatar.classList.remove('is-character');
                     els.typingAvatar.style.background = avatarColor(group.name);
                     els.typingAvatar.style.color = '#fff';
                     const onlineCount = group.agentIds.filter(id => state.agents[id]?.online).length;
@@ -2737,7 +3265,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                         onlineCount + ' / ' + group.agentIds.length + ' 个成员在线');
                     const chips = [];
                     if (group.managerAgentId) {
-                        chips.push('<span class="chip" style="color:var(--warning)" title="管理者 agent：@它 可调度群内其他 agent">★ ' + escapeHtml(groupMemberName(group.managerAgentId)) + '</span>');
+                        chips.push('<span class="chip" style="color:var(--warning-text)" title="管理者 agent：@它 可调度群内其他 agent">★ ' + escapeHtml(groupMemberName(group.managerAgentId)) + '</span>');
                     }
                     chips.push('<span class="chip" title="@成员 或 @全体 发消息">' + group.agentIds.length + ' 个成员 · ' +
                         '<span class="agent-status-text ' + (onlineCount ? 'online' : 'offline') + '">' + onlineCount + ' 在线</span></span>');
@@ -2753,20 +3281,23 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 const agent = state.agents[session.agentId];
                 els.chatTitle.textContent = agentDisplayName(agent) || session.agentId;
                 els.chatTitle.style.cursor = 'pointer';
-                els.chatTitle.title = '查看 智能体 详情';
+                els.chatTitle.title = '查看智能体详情';
                 els.chatTitle.onclick = () => openAgentDrawer(session.agentId);
-                els.chatSubtitle.textContent = session.title + ' · ' + countText;
-                els.typingAvatar.innerHTML = agentAvatarInner(agent);
-                els.typingAvatar.style.background = avatarColor(agent?.name || session.agentId);
+                els.chatSubtitle.textContent = agent?.digital ? employeeDescription(agent.digital) + ' · ' + countText : session.title + ' · ' + countText;
+                if (agent?.digital) els.chatTitle.title = '数字员工 · ' + employeeDescription(agent.digital);
+                els.typingAvatar.innerHTML = agentAvatarInner(agent, { agentId: session.agentId, decorative: false });
+                els.typingAvatar.classList.add('is-character');
+                els.typingAvatar.style.background = '';
                 const chips = [];
+                if (agentBrandHtml(agent)) chips.push(agentBrandHtml(agent));
                 const statusClass = agent?.online ? (agent.busy ? 'busy' : 'online') : 'offline';
                 const statusText = agent?.online ? (agent.busy ? '忙碌' : '在线') : '离线';
                 setChatStatusDot(statusClass, agentDisplayName(agent) + ' · ' + statusText);
                 if (agent?.status === 'pending' || agent?.approvalStatus === 'pending') {
-                    chips.push('<span class="chip" style="color: var(--warning)">待审批</span>');
+                    chips.push('<span class="chip" style="color:var(--warning-text)">待审批</span>');
                 } else {
                     // 状态 chip 常显：在线(绿)/忙碌(黄,脉冲)/离线(灰)，一眼可见
-                    chips.push('<span class="chip chip-status ' + statusClass + '" title="智能体 实时状态">' +
+                    chips.push('<span class="chip chip-status ' + statusClass + '" title="智能体实时状态">' +
                         '<span class="status-dot ' + statusClass + '"></span>' + statusText + '</span>');
                 }
                 // 当前模型单独成 chip；command 类 capability 是给斜杠菜单用的，不占展示位
@@ -2776,7 +3307,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 }
                 // C7：会话级命令/技能（项目技能）尚在加载
                 if (sessionCapLoading && !sessionCapabilities.has(sessionCapKey(session.agentId, session.id))) {
-                    chips.push('<span class="chip" style="color:var(--text-tertiary)" title="智能体 正在加载本目录的项目命令与技能">⟳ 正在加载项目技能</span>');
+                    chips.push('<span class="chip" style="color:var(--text-tertiary)" title="智能体正在加载本目录的项目命令与技能">⟳ 正在加载项目技能</span>');
                 }
                 chips.push(workdirChipHtml(session));
                 els.headerChips.innerHTML = chips.join('');
@@ -2785,103 +3316,708 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
 
             const MSG_PAGE = 50;
 
+            /* ---------- 智能体形象预设（本机展示偏好） ---------- */
+            function presetStorageKey(userId) { return PRESET_STORAGE_PREFIX + encodeURIComponent(userId); }
+            function validPresetId(id) { return typeof id === 'string' && colleaguePresets().some(p => p.id === id); }
+            function loadPresetMap() {
+                const userId = state.user?.id || null;
+                if (presetCache.userId === userId) return presetCache.map;
+                let map = {};
+                if (userId) {
+                    try {
+                        const parsed = JSON.parse(localStorage.getItem(presetStorageKey(userId)) || '{}');
+                        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                            for (const [agentId, presetId] of Object.entries(parsed)) if (validPresetId(presetId)) map[agentId] = presetId;
+                        }
+                    } catch { map = {}; }
+                }
+                presetCache = { userId, map };
+                return map;
+            }
+            // 返回当前账号为该智能体选定的预设；未选择或无效时返回 null（由渲染器按 agent_id 给出稳定默认）
+            function getColleaguePreset(agentId) {
+                if (!state.user?.id || !agentId) return null;
+                const id = loadPresetMap()[agentId];
+                return Object.hasOwn(loadPresetMap(), agentId) && validPresetId(id) ? id : null;
+            }
+            // presetId 为 null 表示恢复默认。只改变外观，不改身份、名称、任务或权限
+            function setColleaguePreset(agentId, presetId) {
+                const userId = state.user?.id;
+                if (!userId || !agentId || !Object.hasOwn(state.agents, agentId) || !state.agents[agentId] || isGroupKey(agentId)) return false;
+                const owner = state.agents[agentId].owner || state.agents[agentId].owner_id;
+                if (owner && owner !== userId) return false;
+                if (presetId !== null && !validPresetId(presetId)) return false;
+                const map = { ...loadPresetMap() };
+                if (presetId === null) delete map[agentId]; else map[agentId] = presetId;
+                try {
+                    if (Object.keys(map).length) localStorage.setItem(presetStorageKey(userId), JSON.stringify(map));
+                    else localStorage.removeItem(presetStorageKey(userId));
+                } catch { /* 无法写入时仅本页有效 */ }
+                presetCache = { userId, map };
+                if (drawerAgentId === agentId) renderAgentDrawer();
+                renderTeamPortraits(agentId);
+                return true;
+            }
+            // 全页统一入口：所有人物渲染都经过这里，才能一致地带上本机选择
+            function colleaguePortrait(agent, view, options = {}) {
+                const preset = options.preset ?? getColleaguePreset(agent?.id || agent?.agent_id);
+                return renderColleaguePortrait(agent, view, preset ? { ...options, preset } : options);
+            }
+            function refreshAgentAvatars(agentId) {
+                document.querySelectorAll('[data-agent-avatar]').forEach(node => {
+                    const id = node.dataset.agentAvatar;
+                    if (agentId && id !== agentId) return;
+                    const agent = state.agents[id] || { id, name: id === 'agent-unassigned' ? '智能体' : id };
+                    const size = Number(node.dataset.avatarSize) || 30;
+                    const html = colleaguePortrait(agent, colleagueView(agent, { connected: wsConnected, synced: agentRegistryReady }),
+                        { size, framing: 'avatar' });
+                    if (node.innerHTML !== html) node.innerHTML = html;
+                });
+            }
+            function renderTeamPortraits(agentId) {
+                refreshAgentAvatars(agentId);
+                if (workspaceView === 'home') scheduleTeamRender();
+            }
+
+            /* ---------- 工作台：我的智能体团队 ---------- */
+            const STATUS_ORDER = { waiting: 0, working: 1, busy: 2, idle: 3, unknown: 4, reconnecting: 4, offline: 5 };
+            let teamRenderTimer = null;
+            let homeBrowse = { owner: null, query: '', status: 'all', waitingLimit: 4, runningLimit: 6 };
+            function homeBrowseState() {
+                const owner = state.user?.id || null;
+                if (homeBrowse.owner !== owner) homeBrowse = { owner, query: '', status: 'all', waitingLimit: 4, runningLimit: 6 };
+                return homeBrowse;
+            }
+            function setHomeAgentSearch(value) {
+                if (typeof value !== 'string') return false;
+                homeBrowseState().query = value.slice(0, 160);
+                scheduleTeamRender(); return true;
+            }
+            function setHomeAgentStatus(value) {
+                if (!['all', 'online', 'working', 'waiting', 'offline', 'unknown'].includes(value)) return false;
+                homeBrowseState().status = value;
+                scheduleTeamRender(); return true;
+            }
+            function filterHomeAgents(agents, views, query, status) {
+                const normalize = value => String(value || '').normalize('NFKC').toLocaleLowerCase();
+                const words = normalize(query).trim().split(/\s+/).filter(Boolean);
+                return agents.filter(agent => {
+                    const view = views.get(agent.id);
+                    if (status === 'online' && view.presence !== 'online') return false;
+                    if (status === 'working' && !['working', 'busy'].includes(view.status)) return false;
+                    if (status === 'waiting' && view.status !== 'waiting') return false;
+                    if (status === 'offline' && view.presence !== 'offline') return false;
+                    if (status === 'unknown' && !['unknown', 'reconnecting'].includes(view.presence)) return false;
+                    if (!words.length) return true;
+                    const capabilities = (Array.isArray(agent.capabilities) ? agent.capabilities : []).map(c =>
+                        typeof c === 'string' ? c : [c?.name, c?.description, c?.type].filter(Boolean).join(' '));
+                    const haystack = normalize([agent.id, agent.name, agent.nickname, agent.brandName, agent.brandId,
+                        view.name, view.role, view.device, agent.digital && employeeDescription(agent.digital), ...capabilities].filter(Boolean).join(' '));
+                    return words.every(word => haystack.includes(word));
+                });
+            }
+            function setHomeTaskLimit(status, action) {
+                if (!['waiting', 'running'].includes(status) || !['more', 'less'].includes(action)) return false;
+                const browse = homeBrowseState(), key = status + 'Limit';
+                browse[key] = action === 'less' ? (status === 'waiting' ? 4 : 6) : Math.min(10000, browse[key] + 20);
+                renderDashboard(); return true;
+            }
+            function homeTaskListHtml(tasks, status) {
+                const browse = homeBrowseState(), initial = status === 'waiting' ? 4 : 6;
+                const limit = browse[status + 'Limit'], shown = tasks.slice(0, limit);
+                if (!tasks.length) {
+                    if (taskSummarySync.stale) return '<p class="home-empty home-load-error">任务概况暂时无法更新。</p>' +
+                        '<button type="button" class="home-text-action" data-retry-task-summary data-key="retry-' + status + '"' +
+                        (!wsConnected || taskSummaryRunning || taskSummaryTimer ? ' disabled' : '') + '>重试同步</button>';
+                    return '<p class="home-empty">' + (!wsConnected ? '连接后显示任务概况。' : !taskSummarySync.synced ? '正在同步…'
+                        : status === 'waiting' ? '目前没有等待你确认的事。' : '没有运行中的任务。') + '</p>';
+                }
+                let html = shown.map(t => summaryItemHtml(t, { compact: status === 'running' })).join('');
+                if (tasks.length > initial) {
+                    html += '<div class="home-task-pages"><span>' + shown.length + ' / ' + tasks.length + ' 项</span>' +
+                        (shown.length < tasks.length ? '<button type="button" class="home-text-action" data-task-list="' + status + '" data-task-action="more" data-key="task-more-' + status + '">再显示 ' + Math.min(20, tasks.length - shown.length) + ' 项</button>' : '') +
+                        (limit > initial ? '<button type="button" class="home-text-action" data-task-list="' + status + '" data-task-action="less" data-key="task-less-' + status + '">收起</button>' : '') + '</div>';
+                }
+                return html;
+            }
+
+            function setWorkspaceView(view) {
+                directChat.close();
+                workspaceView = view === 'chat' ? 'chat' : 'home';
+                state.workspaceView = workspaceView;
+            }
+
+            function teamViewMode() {
+                if (state.teamView === 'grid' || state.teamView === 'list') return state.teamView;
+                return window.innerWidth <= 768 ? 'list' : 'grid';
+            }
+
+            // 事件频繁（流式输出、上下线）时合并成一次重绘
+            function scheduleTeamRender() {
+                if (teamRenderTimer) return;
+                teamRenderTimer = setTimeout(() => {
+                    teamRenderTimer = null;
+                    if (workspaceView === 'home') renderDashboard();
+                    if (drawerAgentId) renderAgentDrawer();
+                }, 120);
+            }
+
+            function teamAgents() {
+                return Object.values(state.agents).filter(a => a && a.id && !isGroupKey(a.id));
+            }
+
+            // 人物状态的任务证据：全局摘要在前，本页已知的终态在后（终态优先，避免摘要滞后时误显示“在工作”）
+            function colleagueTasks() {
+                const tasks = [];
+                for (const t of globalTaskSummaries.values()) {
+                    if (t.agent_id && !isGroupKey(t.agent_id)) tasks.push(t);
+                }
+                for (const t of pendingTasks.values()) {
+                    if (!t.agentId || isGroupKey(t.agentId)) continue;
+                    tasks.push({ task_id: t.taskId, agent_id: t.agentId, session_id: t.sessionId, done: !!t.done,
+                        status: t.done ? 'completed' : (t.waitingForInput ? 'waiting' : 'running'), created_at: t.startTime });
+                }
+                return tasks;
+            }
+
+            function summaryTime(t) {
+                const v = t.updated_at ?? t.created_at;
+                const n = typeof v === 'number' ? v : Date.parse(v);
+                return Number.isFinite(n) ? n : 0;
+            }
+
+            function teamStatusHtml(view) {
+                return '<span class="team-status status-' + view.status + '"><span class="team-status-ico" aria-hidden="true"></span>' +
+                    (view.stale ? '<span class="team-stale">上次已知</span>' : '') +
+                    '<strong>' + escapeHtml(view.label) + '</strong>' +
+                    (view.waitingCount > 1 ? '<span class="team-status-extra">' + view.waitingCount + ' 项</span>' : '') + '</span>';
+            }
+
+            function taskSessionTitle(task) {
+                const session = findSession(task.session_id || task.sessionId);
+                return session ? session.title : '尚未在本页打开的会话';
+            }
+
+            function summaryItemHtml(t, { compact = false } = {}) {
+                const agent = state.agents[t.agent_id];
+                const group = t.group_id ? groupFromKey(groupKeyOf(t.group_id)) : null;
+                const waiting = t.status === 'waiting';
+                const who = agent ? agentDisplayName(agent) : (group ? group.name : '智能体');
+                const portrait = agent
+                    ? agentAvatarInner(agent, { size: compact ? 32 : 36 })
+                    : '<span class="home-task-ico" aria-hidden="true"></span>';
+                const time = summaryTime(t);
+                const stateText = waiting ? '等你确认' + (t.waiting_count > 1 ? ' ' + t.waiting_count + ' 项' : '') : '运行中';
+                return '<button type="button" class="home-task kind-' + (waiting ? 'waiting' : 'running') + '" data-summary-task="' + escapeAttr(t.task_id) + '" data-key="sum-' + escapeAttr(t.task_id) + '"' +
+                    ' aria-label="' + escapeAttr([taskSessionTitle(t), who, stateText, time ? relativeTime(time) : '', waiting ? '打开对话处理' : '打开对话'].filter(Boolean).join('，')) + '">' +
+                    portrait +
+                    '<span class="home-task-text"><strong class="home-task-title">' + escapeHtml(taskSessionTitle(t)) + '</strong>' +
+                        '<span class="home-task-sub"><span class="home-task-state">' + stateText + '</span>' +
+                        '<span>' + escapeHtml(who) + (group && agent ? ' · ' + escapeHtml(group.name) : '') + '</span>' +
+                        (time ? '<span>' + relativeTime(time) + '</span>' : '') + '</span>' +
+                    '</span><span class="home-task-go" aria-hidden="true">' + (waiting ? '去处理' : '›') + '</span></button>';
+            }
+
+            function sessionRowHtml(sx, { peek = false } = {}) {
+                const count = sx.messageCount ?? sx.messages?.length ?? 0;
+                const preview = sessionPreview(sx);
+                const peekState = drawerPeeks.get(sx.id);
+                let peekHtml = '';
+                if (peekState === 'loading') peekHtml = '<div class="ws-peek">正在读取最近回复…</div>';
+                else if (peekState === 'error') peekHtml = '<div class="ws-peek is-error">读取失败，请打开对话查看。</div>';
+                else if (peekState === 'shown') {
+                    const last = lastAssistantText(sx);
+                    peekHtml = '<div class="ws-peek' + (last?.error ? ' is-error' : '') + '">' +
+                        (last ? (last.error ? '出错：' : '') + escapeHtml(last.text || '（回复没有文字内容）') : '这个会话还没有智能体回复。') + '</div>';
+                }
+                return '<div class="ws-session">' +
+                    '<button type="button" class="ws-session-main" data-session-open="' + escapeAttr(sx.id) + '" data-target="' + escapeAttr(sx.agentId) + '" data-key="open-' + escapeAttr(sx.id) + '">' +
+                        '<strong>' + escapeHtml(sx.title || '会话') + '</strong>' +
+                        '<span>' + relativeTime(sx.updatedAt || 0) + ' · ' + count + ' 条' + (preview ? ' · ' + escapeHtml(preview) : '') + '</span>' +
+                    '</button>' +
+                    (peek && count ? '<button type="button" class="ws-peek-btn" data-session-peek="' + escapeAttr(sx.id) + '" data-key="peek-' + escapeAttr(sx.id) + '" aria-expanded="' + (peekState === 'shown') + '">' + (peekState === 'shown' ? '收起' : '最近回复') + '</button>' : '') +
+                    peekHtml + '</div>';
+            }
+
+            function teamCardTaskLine(agent, view) {
+                if (view.task) {
+                    const title = taskSessionTitle(view.task);
+                    const time = summaryTime(view.task);
+                    return '<span class="team-card-task is-live">' + escapeHtml(title) + (time ? '<span class="team-card-time">' + relativeTime(time) + '</span>' : '') + '</span>';
+                }
+                const latest = Object.values(state.sessions[agent.id] || {}).sort((x, y) => (y.updatedAt || 0) - (x.updatedAt || 0))[0];
+                if (latest) return '<span class="team-card-task">' + escapeHtml(latest.title || '会话') + '<span class="team-card-time">' + relativeTime(latest.updatedAt || 0) + '</span></span>';
+                return '<span class="team-card-task is-empty">尚无对话</span>';
+            }
+
             function renderDashboard() {
-                const agents = Object.values(state.agents);
-                const online = agents.filter(a => a.online).length;
-                const busy = agents.filter(a => a.busy).length;
-                const sessionCount = Object.values(state.sessions)
-                    .reduce((n, m) => n + Object.keys(m).length, 0);
+                const home = document.getElementById('emptyState');
+                const focusKey = home && home.contains(document.activeElement) ? document.activeElement?.dataset?.key : null;
+                const agents = teamAgents();
+                const tasks = colleagueTasks();
+                const viewOpts = { tasks, connected: wsConnected, synced: agentRegistryReady };
+                const views = new Map(agents.map(a => [a.id, colleagueView(a, viewOpts)]));
+                const browse = homeBrowseState();
+                const registryLoading = agentRegistryRequest && validSync(agentRegistryRequest.context);
+                const onboarding = agents.length === 0 && agentRegistryReady && !agentRegistryError && !registryLoading;
 
                 const h = new Date().getHours();
                 const slot = h < 6 ? '夜深了' : h < 12 ? '早上好' : h < 14 ? '中午好' : h < 18 ? '下午好' : h < 23 ? '晚上好' : '夜深了';
                 const name = currentUserName();
                 els.dashGreeting.textContent = name ? (slot + '，' + name) : '欢迎使用 YwMatrix';
-                const onboarding = agents.length === 0;
-                document.getElementById('dashOnboarding').hidden = !onboarding;
                 document.getElementById('dashDescription').textContent = onboarding
-                    ? '先连接你的终端，再把任务交给 智能体。'
-                    : '继续上次的对话，或选择一个在线智能体 开始新任务。';
-                els.dashStats.hidden = onboarding;
-                document.getElementById('dashRecentTitle').hidden = onboarding;
-                els.dashRecent.hidden = onboarding;
-                const sessions = Object.values(state.sessions).flatMap(byAgent => Object.values(byAgent))
-                    .filter(s => state.agents[s.agentId] || groupFromKey(s.agentId))
-                    .sort((a, b) => b.updatedAt - a.updatedAt);
-                const continueButton = document.getElementById('dashContinue');
-                continueButton.hidden = !sessions.length;
-                continueButton.onclick = () => {
-                    const recentSession = sessions[0];
-                    state.currentAgentId = recentSession.agentId;
-                    selectSession(recentSession.id);
-                };
-                const taskList = document.getElementById('dashTasks');
-                taskList.replaceChildren();
-                [...pendingTasks.values()].filter(t => !t.done)
-                    .sort((a, b) => Number(!!b.waitingForInput) - Number(!!a.waitingForInput)).slice(0, 4).forEach(task => {
-                        const button = document.createElement('button');
-                        button.className = 'dash-task';
-                        button.textContent = (task.waitingForInput ? '待确认 · ' : '运行中 · ') +
-                            (state.sessions[task.agentId]?.[task.sessionId]?.title || agentDisplayName(state.agents[task.agentId]) || '任务');
-                        button.onclick = () => { state.currentAgentId = task.agentId; selectSession(task.sessionId); };
-                        taskList.append(button);
-                    });
+                    ? '先接入一台设备，再把任务交给智能体。'
+                    : agentRegistryError && !agents.length ? 'Agent 列表暂时无法读取，请重试。'
+                    : !agents.length ? (wsConnected ? '正在读取已接入的 Agent…' : '连接后读取已接入的 Agent。') : '选择一位智能体，交代一项任务。';
+                document.getElementById('dashOnboarding').hidden = !onboarding;
 
-                const cards = [
-                    { icon: ICONS.cpu, num: online + ' / ' + agents.length, lbl: '在线智能体' },
-                    { icon: ICONS.activity, num: busy, lbl: '忙碌中' },
-                    { icon: ICONS.chat, num: sessionCount, lbl: '会话总数' }
-                ];
-                els.dashStats.innerHTML = cards.map(c =>
-                    '<div class="dash-card"><div class="dc-icon">' + c.icon + '</div>' +
-                    '<div class="dc-body"><div class="dc-num">' + c.num + '</div><div class="dc-lbl">' + c.lbl + '</div></div></div>'
-                ).join('');
+                // 同步状态：断线显示上次已知；任务概况同步失败时保留旧数据并标明
+                const note = document.getElementById('homeSyncNote');
+                let noteText = '';
+                if (!wsConnected && state.user) noteText = '正在重新连接，以下为上次已知状态。';
+                else if (taskSummarySync.stale) noteText = '任务概况暂未更新' + (taskSummarySync.at ? '（上次同步 ' + relativeTime(taskSummarySync.at) + '）' : '') +
+                    (/method|not found|-32601/i.test(taskSummarySync.error) ? '：网关暂不支持全局任务概况' : '') + '。';
+                note.textContent = noteText;
+                note.hidden = !noteText;
+                const retry = document.getElementById('homeSyncRetry');
+                retry.hidden = !taskSummarySync.stale;
+                retry.disabled = !wsConnected || taskSummaryRunning || !!taskSummaryTimer;
 
-                els.dashPickAgent.style.display = online ? '' : 'none';
-                els.dashPickAgent.querySelector('.sc-icon').innerHTML = ICONS.terminal;
-                els.dashPalette.querySelector('.sc-icon').innerHTML = ICONS.search;
+                // 需要你处理：全局等待确认的任务；摘要不含确认凭据，点击进入原对话处理
+                const waiting = [...globalTaskSummaries.values()].filter(t => t.status === 'waiting').sort((x, y) => summaryTime(y) - summaryTime(x));
+                const attention = document.getElementById('dashTasks');
+                const waitingTotal = Math.max(taskSummaryCounts.waiting || 0, waiting.length);
+                document.getElementById('homeAttentionCount').textContent = waitingTotal ? String(waitingTotal) : '';
+                attention.innerHTML = homeTaskListHtml(waiting, 'waiting');
 
-                const recent = agents
-                    .slice()
-                    .sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || (b.lastHeartbeat || 0) - (a.lastHeartbeat || 0))
-                    .slice(0, 4);
-                if (recent.length === 0) {
-                    els.dashRecent.innerHTML = '<div class="dash-recent-empty">暂无智能体，可前往个人中心接入，或用配对码连接 AgentClient</div>';
-                } else {
-                    els.dashRecent.innerHTML = recent.map(a => {
-                        const status = a.online ? (a.busy ? 'busy' : 'online') : 'offline';
-                        return '<button class="dash-mini-agent" data-agent="' + escapeAttr(a.id) + '" title="' + escapeAttr(agentDisplayName(a)) + '">' +
-                            '<div class="dma-top"><span class="agent-avatar" style="background:' + avatarColor(a.name || a.id) + '">' + agentAvatarInner(a) + '</span>' +
-                            '<span class="status-dot ' + status + '"></span></div>' +
-                            '<div class="dma-name">' + escapeHtml(agentDisplayName(a)) + '</div>' +
-                            '<div class="dma-meta">' + (a.platform?.os ? escapeHtml(a.platform.os) : '—') + '</div>' +
-                            '</button>';
-                    }).join('');
-                    els.dashRecent.querySelectorAll('.dash-mini-agent').forEach(btn => {
-                        btn.addEventListener('click', () => {
-                            const id = btn.getAttribute('data-agent');
-                            if (state.agents[id]) selectAgent(id);
-                        });
-                    });
+                // 交代任务：唯一的输入区放在这里，收件人用本地草稿，发送才建立会话
+                const select = document.getElementById('homeRecipient');
+                const recipient = state.agents[state.currentAgentId] && !isGroupKey(state.currentAgentId) ? state.agents[state.currentAgentId] : null;
+                const sorted = agents.slice().sort((x, y) => (STATUS_ORDER[views.get(x.id).status] ?? 9) - (STATUS_ORDER[views.get(y.id).status] ?? 9)
+                    || views.get(x.id).name.localeCompare(views.get(y.id).name, 'zh'));
+                select.innerHTML = '<option value="">' + (agents.length ? '选择智能体…' : '还没有可交办的智能体') + '</option>' +
+                    sorted.map(a => '<option value="' + escapeAttr(a.id) + '"' + (recipient?.id === a.id ? ' selected' : '') + '>' +
+                        escapeHtml(views.get(a.id).name + (a.digital ? '（数字员工）' : '') + ' · ' + views.get(a.id).label) + '</option>').join('');
+                select.disabled = !agents.length;
+                const rview = recipient ? views.get(recipient.id) : null;
+                document.getElementById('homeRecipientPortrait').innerHTML = recipient ? agentAvatarInner(recipient, { size: 32 }) : '';
+                document.getElementById('homeRecipientStatus').innerHTML = rview ? teamStatusHtml(rview) : '';
+                const draft = recipient ? conversationView() : null;
+                const workdirBtn = document.getElementById('homeWorkdirBtn');
+                workdirBtn.hidden = !draft?.isDraft || !!recipient?.digital;
+                if (draft?.isDraft) {
+                    workdirBtn.textContent = '工作目录：' + (draft.workdir || '智能体默认目录');
+                    workdirBtn.title = '设置首条消息使用的工作目录';
                 }
+
+                // 团队卡片：真实智能体与真实状态；外观按 agent_id 固定
+                const mode = teamViewMode();
+                document.querySelectorAll('[data-team-view]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.teamView === mode)));
+                document.getElementById('homeTeamCount').textContent = agents.length ? String(agents.length) : '';
+                document.getElementById('homeTeamHint').hidden = !agents.length;
+                const queryInput = document.getElementById('homeAgentSearch');
+                if (document.activeElement !== queryInput) queryInput.value = browse.query;
+                document.getElementById('homeAgentStatus').value = browse.status;
+                const filtering = !!browse.query || browse.status !== 'all';
+                const visible = filterHomeAgents(sorted, views, browse.query, browse.status);
+                const clearFilters = home.querySelector('[data-clear-agent-filters]');
+                if (clearFilters) clearFilters.hidden = !filtering;
+                document.getElementById('homeAgentResultCount').textContent = filtering ? '找到 ' + visible.length + ' / ' + agents.length + ' 个' : '';
+                const list = els.dashRecent;
+                list.className = 'team-cards mode-' + mode;
+                if (!visible.some(a => a.id === teamFocusId)) teamFocusId = visible[0]?.id || null;
+                // Keep the retry control outside the frequently rebuilt cards so
+                // background task updates do not remove it during a click.
+                document.getElementById('homeAgentRegistryNote').hidden = !agentRegistryError;
+                document.getElementById('homeAgentRegistryMessage').textContent = agentRegistryError
+                    ? 'Agent 列表读取失败' + (agents.length ? '，以下记录可能不完整。' : '。') : '';
+                document.getElementById('homeAgentRegistryRetry').disabled = !wsConnected || !!registryLoading;
+                list.innerHTML = (visible.length ? visible.map(a => {
+                    const v = views.get(a.id);
+                    const isRecipient = recipient?.id === a.id;
+                    const active = teamFocusId === a.id;
+                    const detail = a.digital ? employeeDescription(a.digital) : v.device;
+                    const label = [v.stale ? '上次已知状态' : '', v.name, a.digital ? '数字员工' : '个人智能体，仅自己可见', v.role !== v.name ? v.role : '', detail, v.label, isRecipient ? '当前收件人' : ''].filter(Boolean).join('，');
+                    return '<div class="team-card-item" role="listitem">' +
+                        '<button type="button" class="team-card status-' + v.status + (isRecipient ? ' is-recipient' : '') + (drawerAgentId === a.id ? ' is-open' : '') + '"' +
+                            ' data-team-agent="' + escapeAttr(a.id) + '" data-key="team-' + escapeAttr(a.id) + '" tabindex="' + (active ? 0 : -1) + '" aria-haspopup="dialog" aria-label="' + escapeAttr(label) + '">' +
+                            (mode === 'grid' ? colleaguePortrait(a, v, { size: 64 }) : agentAvatarInner(a, { size: 40 })) +
+                            '<span class="team-card-body">' +
+                                '<span class="team-card-name identity-title"><strong>' + escapeHtml(v.name) + '</strong>' + identityForAgent(a) + '</span>' +
+                                '<span class="team-card-meta">' + agentBrandHtml(a) + '<span class="team-card-device" title="' + escapeAttr(detail) + '">' + escapeHtml(detail) + '</span></span>' +
+                                teamStatusHtml(v) + teamCardTaskLine(a, v) +
+                            '</span></button>' +
+                        '<button type="button" class="team-card-assign" data-assign-agent="' + escapeAttr(a.id) + '" data-key="assign-' + escapeAttr(a.id) + '" tabindex="' + (active ? 0 : -1) + '"' +
+                            ' aria-label="交办任务给 ' + escapeAttr(v.name) + '"' + (isRecipient ? ' aria-pressed="true"' : '') + '>' + (isRecipient ? '已选' : '交办') + '</button>' +
+                        '</div>';
+                }).join('') : agents.length ? '<div class="home-empty">没有匹配的 Agent。<button type="button" class="home-text-action" data-clear-agent-filters data-key="agent-empty-clear">清除筛选</button></div>'
+                    : agentRegistryError ? '' : '<p class="home-empty">' + (onboarding ? '还没有智能体。接入设备并完成审批后，它们会出现在这里。' : wsConnected ? '正在读取已接入的 Agent…' : '连接后读取已接入的 Agent。') + '</p>');
+
+                // 进行中：全局运行中的任务（不含输出内容）
+                const running = [...globalTaskSummaries.values()].filter(t => t.status === 'running').sort((x, y) => summaryTime(y) - summaryTime(x));
+                const runningTotal = Math.max(taskSummaryCounts.running || 0, running.length);
+                document.getElementById('homeOngoingCount').textContent = runningTotal ? String(runningTotal) : '';
+                document.getElementById('dashOngoing').innerHTML = homeTaskListHtml(running, 'running');
+
+                // 协作：沿用群组与 group.run / run.list，入口进入群聊
+                const groups = Object.values(state.groups || {}).filter(g => g && g.id).slice(0, 3);
+                document.getElementById('dashGroups').innerHTML = groups.length
+                    ? groups.map(g => {
+                        const ids = g.agentIds || [];
+                        const online = ids.filter(id => state.agents[id]?.online).length;
+                        return '<button type="button" class="home-row" data-open-group="' + escapeAttr(g.id) + '" data-key="group-' + escapeAttr(g.id) + '">' +
+                            '<span class="home-row-faces" aria-hidden="true">' + ids.slice(0, 4).map(id => state.agents[id] ? agentAvatarInner(state.agents[id], { size: 24 }) : '').join('') + '</span>' +
+                            '<span class="home-row-text"><strong>' + escapeHtml(g.name || '群组') + '</strong><span>' + ids.length + ' 位成员 · ' + online + ' 位在线</span></span></button>';
+                    }).join('')
+                    : '<p class="home-empty">还没有群组。在左侧「群组」中新建，可让多位智能体协作。</p>';
+
+                // 最近对话：真实会话元数据
+                const recentSessions = Object.values(state.sessions).flatMap(byTarget => Object.values(byTarget))
+                    .filter(sx => state.agents[sx.agentId] || groupFromKey(sx.agentId))
+                    .sort((x, y) => (y.updatedAt || 0) - (x.updatedAt || 0)).slice(0, 6);
+                document.getElementById('dashSessions').innerHTML = recentSessions.length
+                    ? recentSessions.map(sx => '<button type="button" class="home-row" data-session-open="' + escapeAttr(sx.id) + '" data-target="' + escapeAttr(sx.agentId) + '" data-key="recent-' + escapeAttr(sx.id) + '">' +
+                        (isGroupKey(sx.agentId) || !state.agents[sx.agentId] ? targetAvatarHtml(sx.agentId) : agentAvatarInner(state.agents[sx.agentId], { size: 28 })) +
+                        '<span class="home-row-text"><strong>' + escapeHtml(sx.title || '会话') + '</strong><span>' + escapeHtml(targetDisplayName(sx.agentId)) + ' · ' + relativeTime(sx.updatedAt || 0) + '</span></span></button>').join('')
+                    : '<p class="home-empty">还没有对话。选好智能体，就能交代第一项任务。</p>';
+
+                if (focusKey) {
+                    const previous = home.querySelector('[data-key="' + CSS.escape(focusKey) + '"]');
+                    if (previous) previous.focus();
+                    else if (/^task-(more|less)-/.test(focusKey)) document.getElementById(focusKey.endsWith('waiting') ? 'homeAttentionTitle' : 'homeOngoingTitle').focus();
+                    else if (/^(team-|agent-)/.test(focusKey)) queryInput.focus();
+                }
+            }
+
+            // 工作台收件人：只切换本地草稿，停留在工作台
+            function selectHomeRecipient(agentId, { focus = true } = {}) {
+                if (!agentId || !state.agents[agentId] || isGroupKey(agentId)) return false;
+                closeCmdMenu();
+                state.currentAgentId = agentId;
+                state.currentSessionId = null;
+                state.homeAgentId = agentId;
+                teamFocusId = agentId;
+                setWorkspaceView('home');
+                if (focus) composerFocusKey = draftKey(state.user?.id, agentId, 'draft');
+                saveState();
+                renderAgents();
+                renderSessions();
+                renderChat(false, true);
+                warmLocalDraft(agentId);
+                syncChatChrome();
+                if (focus && !draftLoading && composerKey === composerFocusKey) {
+                    const key = composerFocusKey; composerFocusKey = null;
+                    setTimeout(() => { if (composerKey === key && !draftLoading) els.messageInput.focus(); }, 0);
+                }
+                return true;
+            }
+
+            function clearHomeRecipient() {
+                state.currentAgentId = null;
+                state.currentSessionId = null;
+                setWorkspaceView('home');
+                saveState();
+                renderAgents(); renderSessions(); renderChat(); syncChatChrome();
+            }
+
+            // 返回工作台：保留当前智能体作为收件人（群组则沿用上次的工作台收件人）
+            function goHome() {
+                const current = state.currentAgentId;
+                const recipient = current && !isGroupKey(current) && state.agents[current] ? current
+                    : (state.homeAgentId && state.agents[state.homeAgentId] ? state.homeAgentId : null);
+                closeCmdMenu();
+                toggleChatSearch(false);
+                toggleSessionMenu(false);
+                state.currentAgentId = recipient;
+                state.currentSessionId = null;
+                if (recipient) state.homeAgentId = recipient;
+                setWorkspaceView('home');
+                saveState();
+                renderAgents(); renderSessions(); renderChat(); syncChatChrome();
+                setSidebarOpen(false);
+                if (recipient) warmLocalDraft(recipient);
+                requestTaskSummarySync();
+            }
+
+            function openConversation(agentId, sessionId) {
+                if (!agentId || !sessionId) return;
+                closeDrawer();
+                if (state.currentAgentId !== agentId) {
+                    state.currentAgentId = agentId;
+                    renderAgents();
+                }
+                selectSession(sessionId);
+                if (window.innerWidth <= 768) setSidebarOpen(false);
+            }
+
+            // 摘要只有会话定位信息：找到（必要时刷新目录后再找）真实会话，进入原对话里的确认卡处理
+            async function openTaskSummary(taskId) {
+                const summary = globalTaskSummaries.get(taskId);
+                if (!summary?.session_id) return;
+                let session = findSession(summary.session_id);
+                if (!session && wsConnected) {
+                    const context = syncContext();
+                    await syncAllSessions({ force: true });
+                    if (!validSync(context)) return;
+                    session = findSession(summary.session_id);
+                }
+                if (!session) {
+                    showToast('暂时找不到这项任务所在的会话，请稍后重试', 'warning');
+                    requestTaskSummarySync();
+                    return;
+                }
+                openConversation(session.agentId, session.id);
+            }
+
+            // 每张卡片包在各自的定位容器里，offsetTop 恒为 0；按视觉位置统计第一行的卡片数
+            function teamCardColumns(cards) {
+                if (teamViewMode() === 'list' || !cards.length) return 1;
+                const top = cards[0].getBoundingClientRect().top;
+                return Math.max(1, cards.filter(card => Math.abs(card.getBoundingClientRect().top - top) < 4).length);
+            }
+
+            function bindTeamHomeEvents() {
+                const home = document.getElementById('emptyState');
+                home.addEventListener('click', e => {
+                    const t = e.target.closest('button');
+                    if (!t || t.disabled || !home.contains(t)) return;
+                    if (t.dataset.teamAgent) { teamFocusId = t.dataset.teamAgent; openAgentDrawer(t.dataset.teamAgent); }
+                    else if (t.dataset.assignAgent) selectHomeRecipient(t.dataset.assignAgent);
+                    else if (t.dataset.summaryTask) void openTaskSummary(t.dataset.summaryTask);
+                    else if (t.dataset.sessionOpen) openConversation(t.dataset.target, t.dataset.sessionOpen);
+                    else if (t.dataset.openGroup) selectAgent(groupKeyOf(t.dataset.openGroup));
+                    else if (t.dataset.teamView) { state.teamView = t.dataset.teamView; saveState(); renderDashboard(); }
+                    else if (t.id === 'homeWorkdirBtn') openWorkdirModal();
+                    else if ('clearAgentFilters' in t.dataset) {
+                        const browse = homeBrowseState(); browse.query = ''; browse.status = 'all';
+                        document.getElementById('homeAgentSearch').value = '';
+                        renderDashboard(); document.getElementById('homeAgentSearch').focus();
+                    } else if (t.dataset.taskList) setHomeTaskLimit(t.dataset.taskList, t.dataset.taskAction);
+                    else if ('retryTaskSummary' in t.dataset) { requestTaskSummarySync(); renderDashboard(); }
+                    else if ('retryAgentRegistry' in t.dataset) { void syncAgentRegistry(); }
+                });
+                document.getElementById('homeAgentSearch').addEventListener('input', e => setHomeAgentSearch(e.target.value));
+                document.getElementById('homeAgentStatus').addEventListener('change', e => setHomeAgentStatus(e.target.value));
+                document.getElementById('homeRecipient').addEventListener('change', e => {
+                    const id = e.target.value;
+                    if (id) selectHomeRecipient(id, { focus: false }); else clearHomeRecipient();
+                });
+                // 团队卡片：漫游 tabindex，方向键移动，Enter 打开工位
+                els.dashRecent.addEventListener('keydown', e => {
+                    const cards = [...els.dashRecent.querySelectorAll('.team-card')];
+                    const i = cards.indexOf(document.activeElement);
+                    if (i < 0) return;
+                    const cols = teamCardColumns(cards);
+                    let j = i;
+                    if (e.key === 'ArrowRight') j = Math.min(cards.length - 1, i + 1);
+                    else if (e.key === 'ArrowLeft') j = Math.max(0, i - 1);
+                    else if (e.key === 'ArrowDown') j = Math.min(cards.length - 1, i + cols);
+                    else if (e.key === 'ArrowUp') j = Math.max(0, i - cols);
+                    else if (e.key === 'Home') j = 0;
+                    else if (e.key === 'End') j = cards.length - 1;
+                    else return;
+                    e.preventDefault();
+                    els.dashRecent.querySelectorAll('.team-card, .team-card-assign').forEach(el => { el.tabIndex = -1; });
+                    cards[j].tabIndex = 0;
+                    const assign = cards[j].parentElement?.querySelector('.team-card-assign');
+                    if (assign) assign.tabIndex = 0;
+                    teamFocusId = cards[j].dataset.teamAgent;
+                    cards[j].focus();
+                });
+                els.drawerBody.addEventListener('click', e => {
+                    const t = e.target.closest('button');
+                    if (!t || t.disabled || !drawerAgentId) return;
+                    const agentId = drawerAgentId;
+                    if (t.dataset.wsTab) {
+                        drawerTab = t.dataset.wsTab;
+                        renderAgentDrawer();
+                        els.drawerBody.querySelector('[data-ws-tab="' + drawerTab + '"]')?.focus();
+                    } else if ('drawerAssign' in t.dataset) {
+                        closeDrawer();
+                        selectHomeRecipient(agentId);
+                    } else if ('drawerContinue' in t.dataset) {
+                        const latest = Object.values(state.sessions[agentId] || {}).sort((x, y) => (y.updatedAt || 0) - (x.updatedAt || 0))[0];
+                        if (latest) openConversation(agentId, latest.id);
+                    } else if (t.dataset.summaryTask) {
+                        void openTaskSummary(t.dataset.summaryTask);
+                    } else if (t.dataset.sessionOpen) {
+                        openConversation(t.dataset.target, t.dataset.sessionOpen);
+                    } else if (t.dataset.sessionPeek) {
+                        void peekSession(t.dataset.sessionPeek);
+                    } else if (t.id === 'nicknameSaveBtn') {
+                        void saveDrawerNickname();
+                    } else if (t.dataset.presetFilter) {
+                        drawerPresetFilter = t.dataset.presetFilter;
+                        renderAgentDrawer();
+                    } else if ('presetReset' in t.dataset) {
+                        setColleaguePreset(agentId, null);
+                        els.drawerBody.querySelector('.preset-input:checked')?.focus();
+                    }
+                });
+                els.drawerBody.addEventListener('change', e => {
+                    const input = e.target;
+                    if (!drawerAgentId || !input.classList?.contains('preset-input') || !input.checked) return;
+                    setColleaguePreset(drawerAgentId, input.value);
+                });
+                // 其他标签页修改同一账号的形象偏好时同步刷新
+                window.addEventListener('storage', e => {
+                    if (e.key && e.key !== presetStorageKey(state.user?.id || '')) return;
+                    presetCache = { userId: null, map: {} };
+                    if (drawerAgentId) renderAgentDrawer();
+                    renderTeamPortraits();
+                });
+                els.drawerBody.addEventListener('keydown', e => {
+                    if (e.target.id === 'nicknameInput' && e.key === 'Enter' && !e.isComposing) { e.preventDefault(); void saveDrawerNickname(); return; }
+                    if (e.target.getAttribute('role') !== 'tab' || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+                    e.preventDefault();
+                    const order = ['current', 'history', 'profile'];
+                    const i = order.indexOf(drawerTab);
+                    drawerTab = e.key === 'Home' ? order[0] : e.key === 'End' ? order[2]
+                        : order[(i + (e.key === 'ArrowRight' ? 1 : order.length - 1)) % order.length];
+                    renderAgentDrawer();
+                    els.drawerBody.querySelector('[data-ws-tab="' + drawerTab + '"]')?.focus();
+                });
+            }
+
+            /* ---------- 全局任务摘要（task.list / task.changed） ---------- */
+            function resetTaskSummaries() {
+                homeBrowse = { owner: null, query: '', status: 'all', waitingLimit: 4, runningLimit: 6 };
+                agentRegistryError = ''; agentRegistryRequest = null;
+                globalTaskSummaries.clear();
+                taskSummaryCounts = { running: 0, waiting: 0 };
+                taskSummaryVersion = '';
+                Object.assign(taskSummarySync, { synced: false, stale: false, at: 0, error: '' });
+                clearTimeout(taskSummaryTimer); taskSummaryTimer = null;
+                taskSummaryAgain = false;
+            }
+
+            // 80ms 合并 + 单飞：task.changed 突发时只拉一次
+            function requestTaskSummarySync() {
+                if (!wsConnected || !state.user?.id) return;
+                if (taskSummaryRunning) { taskSummaryAgain = true; return; }
+                if (taskSummaryTimer) return;
+                taskSummaryTimer = setTimeout(() => {
+                    taskSummaryTimer = null;
+                    void syncTaskSummaries();
+                }, 80);
+            }
+
+            async function fetchTaskSummarySnapshot(context) {
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    const tasks = [];
+                    let cursor = null, version = null, counts = null, restart = false;
+                    for (let page = 0; page < 50; page++) {
+                        const params = { status: 'active', limit: 200 };
+                        if (cursor) params.cursor = cursor;
+                        else if (attempt === 0 && taskSummaryVersion && taskSummarySync.synced) params.if_version = taskSummaryVersion;
+                        let res;
+                        try { res = await rpcCall('task.list', params); }
+                        catch (e) {
+                            // 游标过期（error.data.reason = cursor_expired）：丢弃已取的分页，从头重来一次；
+                            // 旧网关不带 reason 时，分页中途的错误同样只重来一次
+                            if (cursor && (e?.data?.reason === 'cursor_expired' || attempt === 0)) { restart = true; break; }
+                            throw e;
+                        }
+                        if (!validSync(context)) return null;
+                        if (res?.not_modified && !cursor) return { notModified: true, version: res.version || taskSummaryVersion, counts: res.counts };
+                        if (res?.not_modified || (version && res?.version && res.version !== version)) { restart = true; break; }
+                        version = res?.version || version;
+                        counts = res?.counts || counts;
+                        tasks.push(...(Array.isArray(res?.tasks) ? res.tasks : []));
+                        if (!res?.next_cursor) return { tasks, counts, version };
+                        cursor = res.next_cursor;
+                    }
+                    if (!restart) throw new Error('任务列表分页过多');
+                }
+                throw new Error('任务列表在同步期间持续变化，请稍后重试');
+            }
+
+            function applyTaskSummarySnapshot(snapshot) {
+                if (!snapshot.notModified) {
+                    const next = new Map();
+                    for (const t of snapshot.tasks) {
+                        if (!t || !t.task_id || !t.session_id || (t.status !== 'running' && t.status !== 'waiting')) continue;
+                        next.set(t.task_id, { task_id: t.task_id, session_id: t.session_id, agent_id: t.agent_id || '',
+                            group_id: t.group_id || null, parent_task_id: t.parent_task_id || null,
+                            created_at: t.created_at, updated_at: t.updated_at, status: t.status,
+                            waiting_count: Number.isFinite(t.waiting_count) ? t.waiting_count : (t.status === 'waiting' ? 1 : 0) });
+                    }
+                    globalTaskSummaries.clear();
+                    for (const [id, t] of next) globalTaskSummaries.set(id, t);
+                }
+                if (snapshot.counts) taskSummaryCounts = {
+                    running: Number(snapshot.counts.running) || 0, waiting: Number(snapshot.counts.waiting) || 0
+                };
+                else if (!snapshot.notModified) taskSummaryCounts = {
+                    running: [...globalTaskSummaries.values()].filter(t => t.status === 'running').length,
+                    waiting: [...globalTaskSummaries.values()].filter(t => t.status === 'waiting').length
+                };
+                if (snapshot.version) taskSummaryVersion = snapshot.version;
+                Object.assign(taskSummarySync, { synced: true, stale: false, at: Date.now(), error: '' });
+            }
+
+            async function syncTaskSummaries() {
+                if (!wsConnected || !state.user?.id) return;
+                if (taskSummaryRunning) { taskSummaryAgain = true; return; }
+                taskSummaryRunning = true;
+                const context = syncContext();
+                try {
+                    do {
+                        taskSummaryAgain = false;
+                        const snapshot = await fetchTaskSummarySnapshot(context);
+                        if (!snapshot || !validSync(context)) return;
+                        applyTaskSummarySnapshot(snapshot);
+                        scheduleTeamRender();
+                    } while (taskSummaryAgain && validSync(context));
+                } catch (e) {
+                    if (validSync(context)) {
+                        taskSummarySync.stale = true;
+                        taskSummarySync.error = String(e?.message || e);
+                        scheduleTeamRender();
+                    }
+                    console.warn('task summary sync failed', e);
+                } finally {
+                    taskSummaryRunning = false;
+                    if (taskSummaryAgain && wsConnected) requestTaskSummarySync();
+                }
+            }
+
+            function handleTaskChanged(params) {
+                if (!params?.task_id) return;
+                requestTaskSummarySync();
             }
 
             const MAX_VISIBLE_MSGS = 200;
             let chatVisibleLimit = MAX_VISIBLE_MSGS;
             function resetChatVisibleLimit() { chatVisibleLimit = MAX_VISIBLE_MSGS; }
 
+            // 唯一的输入区：工作台时放进 homeComposerSlot，对话时回到主区底部；草稿、附件与目录逻辑完全复用
+            function placeComposer(home = workspaceView === 'home') {
+                const area = document.getElementById('inputArea');
+                const slot = document.getElementById('homeComposerSlot');
+                const main = document.getElementById('mainPane');
+                if (!area || !slot || !main) return;
+                if (home && area.parentNode !== slot) slot.appendChild(area);
+                else if (!home && area.parentNode !== main) main.appendChild(area);
+                area.classList.toggle('in-home', home);
+                main.classList.toggle('is-home', home);
+            }
+
             function renderChat(preserveScroll = false, forceBottom = false) {
-                const session = getCurrentSession();
-                document.querySelector('.input-area').hidden = !session;
+                // 对话视图但目标会话尚未就绪（如群组首个会话创建中）时暂显工作台布局，不改动 workspaceView
+                const session = workspaceView === 'chat' ? conversationView() : null;
+                placeComposer(!session);
+                document.getElementById('inputArea').hidden = false;
                 renderChatHeader();
                 renderTaskStatus();
                 if (!session) {
-                    els.emptyState.style.display = 'flex';
+                    els.emptyState.style.display = ''; // 由样式决定布局（工作台为网格）
                     renderDashboard();
                     els.messages.innerHTML = '';
                     updateInputState();
                     return;
                 }
-                if (session.hasUnread) {
+                if (session.hasUnread && !directChat.activePeer) {
                     session.hasUnread = false;
                     saveSessionStateDebounced(session.agentId);
                     renderSessions();
@@ -2923,7 +4059,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                             btn.disabled = true;
                             btn.textContent = '加载中…';
                             try {
-                                await loadMessages(session, session.messages[0]?.createdAt);
+                                await loadMessages(session, session.messages.find(m => m.__server)?.createdAt);
                                 renderChat(true);
                                 // 搜索态下加载更早消息后重跑过滤，命中集合与新 DOM 同步
                                 if (els.chatSearch.classList.contains('open') && els.chatSearchInput.value.trim()) {
@@ -3036,15 +4172,12 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 avatar.className = 'avatar';
                 if (msg.role === 'user') {
                     const name = currentUserName();
-                    avatar.textContent = name ? name[0].toUpperCase() : 'U';
-                    avatar.style.background = avatarColor(name || 'user');
-                    avatar.style.color = '#fff';
+                    avatar.textContent = humanInitials(name);
+                    avatar.classList.add('people-avatar', 'is-human');
                 } else {
                     const agent = state.agents[msg.agentId];
-                    const agentName = agent?.name || msg.agentId || '智能体';
-                    avatar.innerHTML = agentAvatarInner(agent);
-                    avatar.style.background = avatarColor(String(agentName));
-                    avatar.style.color = '#fff';
+                    avatar.innerHTML = agentAvatarInner(agent, { agentId: msg.agentId });
+                    avatar.classList.add('is-character');
                 }
 
                 const body = document.createElement('div');
@@ -3056,7 +4189,8 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 const delegated = msg.delegated || (typeof msg.taskId === 'string' && msg.taskId.includes('@'));
                 meta.innerHTML = '<span class="message-author">' + (msg.role === 'user' ? '我'
                     : escapeHtml(agentDisplayName(state.agents[msg.agentId]) || msg.agentId || '智能体')) + '</span>' +
-                    (delegated ? '<span class="message-delegated" title="编排子任务：由管理者 智能体 派发">派发</span>' : '') +
+                    (msg.role !== 'user' && state.agents[msg.agentId]?.digital ? identityBadge('digital') : '') +
+                    (delegated ? '<span class="message-delegated" title="编排子任务：由管理者智能体派发">派发</span>' : '') +
                     '<span class="message-time" title="' + new Date(msg.createdAt).toLocaleString() + '">' + formatTime(msg.createdAt) + '</span>' +
                     (msg.durationMs !== undefined
                         ? '<span class="message-duration">耗时 ' + formatDuration(msg.durationMs) + '</span>'
@@ -3186,7 +4320,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 const agent = state.agents[session.agentId];
                 const group = groupFromKey(session.agentId);
                 if (!group && agent && !agent.online) {
-                    showToast('智能体 不在线，无法发送', 'warning');
+                    showToast('智能体不在线，无法发送', 'warning');
                     return;
                 }
                 const text = userMsg.text || '';
@@ -3668,7 +4802,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             // 交互卡片终态：chunk 级 answered/cancelled（网关随任务落库）优先，
             // message.answered 仅兼容旧 localStorage 数据
             const CANCEL_REASON_TEXT = {
-                task_cancelled: '任务取消', interrupted: '被中断', agent_exited: '智能体 退出', 'task ended': '任务结束'
+                task_cancelled: '任务取消', interrupted: '被中断', agent_exited: '智能体退出', 'task ended': '任务结束'
             };
             function chunkResolveState(chunk, msg) {
                 if (chunk.cancelled) {
@@ -4009,6 +5143,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             /* ---------- message flow ---------- */
 
             function appendMessage(session, msg) {
+                invalidateSession(session.id);
                 session.messages.push(msg);
                 session.updatedAt = Date.now();
                 refreshSessionPreview(session);
@@ -4079,6 +5214,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             function updateAssistantMessage(session, msgId, chunk, done, durationMs) {
                 const msg = session.messages.find(m => m.id === msgId);
                 if (!msg) return;
+                if (msg.taskId) streamVersions.set(msg.taskId, (streamVersions.get(msg.taskId) || 0) + 1);
                 if (chunk) {
                     if (session.agentId === state.currentAgentId && session.id === state.currentSessionId) {
                         hideTyping();
@@ -4091,6 +5227,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     }
                 }
                 if (done) {
+                    invalidateSession(session.id);
                     msg.done = true;
                     if (durationMs !== undefined) msg.durationMs = durationMs;
                     refreshSessionPreview(session);
@@ -4098,7 +5235,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 session.updatedAt = Date.now();
                 if (done) { saveSessionState(session.agentId); } else { saveSessionStateDebounced(session.agentId); }
 
-                if (session.id === state.currentSessionId) {
+                if (session.id === state.currentSessionId && !directChat.activePeer) {
                     if (done) {
                         dirtyMessages.delete(msgId);
                         if (streamRenderTimer) { clearTimeout(streamRenderTimer); streamRenderTimer = null; }
@@ -4145,6 +5282,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             /* ---------- selection ---------- */
 
             function selectAgent(agentId) {
+                setWorkspaceView('chat');
                 state.currentAgentId = agentId;
                 closeCmdMenu();
                 resetChatVisibleLimit();
@@ -4157,13 +5295,15 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 renderAgents();
                 renderSessions();
                 renderChat(false, true);
+                warmLocalDraft(agentId);
                 beginSessionCapLoading(getCurrentSession());
                 if (window.innerWidth <= 768) setSidebarOpen(false);
-                syncSessions(agentId);
+                syncSessions(agentId, isGroupKey(agentId));
                 syncChatChrome();
             }
 
             function selectSession(sessionId) {
+                setWorkspaceView('chat');
                 state.currentSessionId = sessionId;
                 closeCmdMenu();
                 resetChatVisibleLimit();
@@ -4182,9 +5322,45 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 }
             }
 
+            async function discardLocalDraft() {
+                const agentId = state.currentAgentId;
+                const userId = state.user?.id;
+                if (!hasUnsentDraft(agentId)) return;
+                if (!await confirmModal('放弃未发送草稿', '将清除这台设备上的草稿文字、附件和工作目录，已发送的会话不受影响。', '放弃草稿')) return;
+                if (state.user?.id !== userId) return;
+                const key = draftKey(userId, agentId, 'draft');
+                drafts.delete(key);
+                conversationDrafts.delete(JSON.stringify([userId, agentId]));
+                if (composerKey === key) {
+                    clearTimeout(draftSaveTimer);
+                    composerFiles = [];
+                    els.messageInput.value = '';
+                    renderAttachStrip(); resizeComposer();
+                }
+                if (state.currentAgentId === agentId) {
+                    renderChatHeader(); renderSessionMenu(); updateInputState();
+                    if (!state.currentSessionId) els.messageInput.focus();
+                }
+            }
+
             async function newSession() {
                 if (!state.currentAgentId) {
                     showToast('请先选择一个智能体', 'warning');
+                    return;
+                }
+                if (!isGroupKey(state.currentAgentId)) {
+                    saveComposer();
+                    setWorkspaceView('chat');
+                    composerFocusKey = draftKey(state.user?.id, state.currentAgentId, 'draft');
+                    state.currentSessionId = null;
+                    saveState();
+                    renderSessions(); renderSessionMenu(); renderChat(false, true);
+                    syncChatChrome();
+                    toggleSessionMenu(false);
+                    if (!draftLoading && composerKey === composerFocusKey) {
+                        const key = composerFocusKey; composerFocusKey = null;
+                        setTimeout(() => { if (composerKey === key && !draftLoading) els.messageInput.focus(); }, 0);
+                    }
                     return;
                 }
                 try {
@@ -4205,13 +5381,23 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             async function clearCurrentSession() {
                 const session = getCurrentSession();
                 if (!session || session.messages.length === 0) return;
-                const ok = await confirmModal('清空会话', '确定清空当前会话的所有消息？', '清空');
-                if (!ok) return;
-                session.messages = [];
-                session.updatedAt = Date.now();
-                saveState();
-                renderChat(false, true);
-                renderSessions();
+                if ([...pendingTasks.values()].some(t => !t.done && t.sessionId === session.id)) {
+                    showToast('当前会话还有任务在执行，请先停止任务再清空', 'warning'); return;
+                }
+                if (!await confirmModal('清空工作台历史', '服务器保存的消息和其他页面的历史会同步清空。要开始全新的对话，请新建会话。', '清空历史')) return;
+                const context = syncContext();
+                try {
+                    await rpcCall('session.clear', { id: session.id });
+                    if (!validSync(context)) return;
+                    directoryMutation++; invalidateSession(session.id);
+                    const live = findSession(session.id);
+                    if (live) {
+                        live.messages = []; live.messageCount = 0; live.preview = '';
+                        loadedSessions.delete(session.id);
+                        saveState(); renderChat(false, true); renderSessions();
+                    }
+                    requestServerSync(session.id);
+                } catch (e) { showToast('清空失败：' + e.message, 'error'); }
             }
 
             function deleteCurrentSession() {
@@ -4259,27 +5445,32 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 wsEverOpened = false;
                 // 凭证走首帧 auth 消息，不再拼进 URL——反代 access log 与浏览器历史不落 token
                 ws = new WebSocket(WS_URL + '?scope=own');
+                const connection = ws;
 
                 const onAuthed = () => {
                     const wasOffline = !!wsWasOnline;
                     wsConnected = true;
+                    registeredAgents.clear();
+                    agentRegistryReady = false;
+                    agentRegistryError = ''; agentRegistryRequest = null;
+                    warmLocalDraft(state.currentAgentId);
+                    void syncAgentRegistry();
+                    void people.sync();
+                    void directChat.sync();
                     wsEverOpened = true;
                     wsWasOnline = true;
                     wsFailCount = 0;
                     setConnectionStatus('connected', '已连接');
                     reconnectDelay = RECONNECT_MIN;
                     updateInputState();
+                    requestTaskSummarySync();
+                    scheduleTeamRender();
                     if (wasOffline) showToast('已重新连接', 'success');
-                    syncGroups();
-                    syncAllSessions();
-                    if (state.currentAgentId) {
-                        // 当前对象补一次定向同步（含"无会话自动建一个"的兜底）
-                        syncSessions(state.currentAgentId);
-                        // 重连后对账当前 session：服务端 done 状态可信，
-                        // 本地流式中的消息（未落库）保留继续收流
-                        const cur = getCurrentSession();
-                        if (cur) syncSessionFromServer(cur);
-                    }
+                    void (async () => {
+                        const context = syncContext();
+                        await syncGroups();
+                        if (validSync(context)) await refreshServerState({ force: true });
+                    })();
                 };
                 let wsAuthed = false;
                 const preAuthQueue = [];
@@ -4288,6 +5479,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     ws.send(JSON.stringify({ jsonrpc: '2.0', id: 'auth-1', method: 'auth', params: { token: state.token } }));
                 };
                 ws.onmessage = (event) => {
+                    if (ws !== connection) return;
                     let msg = null;
                     try { msg = JSON.parse(event.data); }
                     catch (e) { console.error('parse error', e); return; }
@@ -4311,15 +5503,21 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     handleMessage(msg);
                 };
                 ws.onclose = () => {
+                    if (ws !== connection) return;
+                    sessionSyncEpoch++;
                     ws = null;
                     wsConnected = false;
                     setConnectionStatus('disconnected', '已断开');
+                    directChat.connectionChanged();
+                    people.render();
                     // 等 RPC 的 promise 立即失败，别让调用方干等到超时
                     for (const rpc of pendingRpc.values()) rpc.reject(new Error('连接断开'));
                     pendingRpc.clear();
                     // 把在跑的 task / 等 RPC 全部判失败——否则 stop 按钮会一直亮、
                     // 消息卡 typing；重连回来 chunk 已丢，恢复不出来
                     failAllPending('连接断开');
+                    if (taskSummarySync.synced) taskSummarySync.stale = true;
+                    scheduleTeamRender();
                     updateInputState();
                     if (!wsEverOpened) {
                         wsFailCount++;
@@ -4334,6 +5532,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     scheduleReconnect();
                 };
                 ws.onerror = () => {
+                    if (ws !== connection) return;
                     wsConnected = false;
                     setConnectionStatus('disconnected', '连接失败');
                     updateInputState();
@@ -4353,6 +5552,17 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
 
             function logout() {
                 closeSettings();
+                resetPeople();
+                conversationDrafts.clear();
+                registeredAgents.clear(); liveAgentList = []; agentRegistryReady = false;
+                pendingAgentLink = null;
+                try { sessionStorage.removeItem('ywmRequestedAgent'); } catch {}
+                sessionSyncEpoch++;
+                loadedSessions.clear(); sessionSyncFailures.clear(); sessionInfoFailures.clear(); inFlightUserMessages.clear(); directoryVersion = null;
+                pendingTasks.clear(); pendingRequests.clear();
+                resetTaskSummaries();
+                closeDrawer();
+                presetCache = { userId: null, map: {} };
                 state.token = '';
                 // 退出即清用户态缓存：下个账号（含同账号重登前）不继承会话视图
                 state.user = null;
@@ -4361,6 +5571,12 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 state.agents = {};
                 state.currentAgentId = null;
                 state.currentSessionId = null;
+                state.homeAgentId = null;
+                setWorkspaceView('home');
+                els.messages.replaceChildren();
+                els.drawerBody.replaceChildren();
+                els.sessionMenuList.replaceChildren();
+                renderAgents(); renderGroups(); renderSessions(); renderChat();
                 saveState();
                 if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
                 if (ws) {
@@ -4404,8 +5620,19 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             }
 
             function handleMessage(msg) {
-                if (msg.method === 'admin.agent.event') {
+                if (msg.method === 'directory.changed') {
+                    void people.sync();
+                    directChat.changed();
+                } else if (msg.method === 'directory.presence') {
+                    people.updatePresence(msg.params?.online);
+                } else if (msg.method === 'direct.changed') {
+                    directChat.changed(msg.params?.peer_id);
+                } else if (msg.method === 'admin.agent.event') {
                     handleAgentEvent(msg.params);
+                } else if (msg.method === 'session.changed') {
+                    handleSessionChanged(msg.params);
+                } else if (msg.method === 'task.changed') {
+                    handleTaskChanged(msg.params);
                 } else if (msg.method === 'admin.task.progress') {
                     handleTaskProgress(msg.params);
                 } else if (msg.method === 'admin.agentList') {
@@ -4421,16 +5648,30 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 const rpc = pendingRpc.get(msg.id);
                 if (rpc) {
                     pendingRpc.delete(msg.id);
-                    if (msg.error) rpc.reject(new Error(msg.error.message || '请求失败'));
+                    // 保留 JSON-RPC 错误码与 data（如 task.list 的 cursor_expired），调用方据此判断
+                    if (msg.error) rpc.reject(Object.assign(new Error(msg.error.message || '请求失败'), {
+                        code: msg.error.code, data: msg.error.data
+                    }));
                     else rpc.resolve(msg.result);
                     return;
                 }
                 const taskId = pendingRequests.get(msg.id);
                 if (!taskId) return;
                 pendingRequests.delete(msg.id);
-                if (!msg.error) return;
+                if (!msg.error) {
+                    const task = pendingTasks.get(taskId);
+                    if (task) {
+                        task.accepted = true;
+                        const session = findSession(task.sessionId);
+                        const user = session?.messages.find(m => m.id === task.userMessageId);
+                        if (user) inFlightUserMessages.delete(user.id);
+                        invalidateSession(task.sessionId); requestServerSync(task.sessionId);
+                    }
+                    return;
+                }
                 const task = pendingTasks.get(taskId);
                 if (!task) return;
+                inFlightUserMessages.delete(task.userMessageId);
                 const session = state.sessions[task.agentId]?.[task.sessionId];
                 if (session) {
                     updateAssistantMessage(session, task.messageId,
@@ -4454,11 +5695,12 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     owner: a.owner_id || '',
                     capabilities: a.capabilities || base.capabilities || [],
                     platform: a.platform || base.platform || null,
-                    brandId: a.brand_id ?? base.brandId ?? null,
-                    brandName: a.brand_name ?? base.brandName ?? null,
-                    logo_url: a.logo_url ?? base.logo_url ?? null,
+                    brandId: a.brand_id !== undefined ? a.brand_id : base.brandId ?? null,
+                    brandName: a.brand_name !== undefined ? a.brand_name : base.brandName ?? null,
+                    logo_url: a.logo_url !== undefined ? a.logo_url : base.logo_url ?? null,
                     approvalStatus: a.approval_status || base.approvalStatus || 'approved',
-                    lastHeartbeat: a.last_heartbeat ? Date.parse(a.last_heartbeat) : (base.lastHeartbeat || null)
+                    lastHeartbeat: (a.last_heartbeat ?? a.last_seen)
+                        ? new Date(a.last_heartbeat ?? a.last_seen).getTime() : (base.lastHeartbeat || null)
                 };
             }
 
@@ -4467,16 +5709,79 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 return (a.nickname && a.nickname.trim()) || a.name || a.id;
             }
 
+            async function syncAgentRegistry() {
+                if (!wsConnected || !state.user?.id) return;
+                const context = syncContext();
+                if (agentRegistryRequest && validSync(agentRegistryRequest.context)) return;
+                const request = { context };
+                agentRegistryRequest = request;
+                scheduleTeamRender();
+                const rows = new Map();
+                let offset = 0, total = Infinity;
+                try {
+                    while (offset < total) {
+                        const result = await rpcCall('agent.list', { owner_id: state.user.id, limit: 200, offset });
+                        if (!validSync(context)) return;
+                        const page = result.agents || [];
+                        for (const agent of page) rows.set(agent.id, agent);
+                        offset += page.length;
+                        total = Number.isFinite(result.total) ? result.total : offset;
+                        if (!page.length) break;
+                    }
+                    registeredAgents.clear();
+                    for (const [id, agent] of rows) registeredAgents.set(id, agent);
+                    agentRegistryReady = true;
+                    agentRegistryError = '';
+                    handleAgentList({ agents: liveAgentList });
+                } catch (error) {
+                    if (!validSync(context)) return;
+                    agentRegistryReady = true;
+                    agentRegistryError = String(error?.message || error);
+                    if (pendingAgentLink) {
+                        pendingAgentLink = null;
+                        try { sessionStorage.removeItem('ywmRequestedAgent'); } catch {}
+                        showToast('暂时无法加载目标智能体，请稍后重新打开链接', 'warning');
+                    }
+                    console.warn('agent registry unavailable', error);
+                } finally {
+                    if (agentRegistryRequest === request) { agentRegistryRequest = null; scheduleTeamRender(); }
+                }
+            }
+
             function handleAgentList(params) {
                 hideBoot(); // 首轮 agent 数据到达 = 启动完成
                 const list = params.agents || [];
+                liveAgentList = list;
                 const next = {};
+                for (const [id, agent] of registeredAgents) next[id] = agentFromInfo({
+                    ...agent, status: agent.approval_status === 'pending' ? 'pending' : 'offline'
+                }, state.agents[id]);
                 list.forEach(a => { next[a.id] = agentFromInfo(a, state.agents[a.id]); });
+                for (const entry of people.digitalEntries) {
+                    const own = Object.hasOwn(next, entry.id) ? next[entry.id] : null;
+                    next[entry.id] = {
+                        id: entry.id, name: entry.display_name, digital: entry, online: entry.online,
+                        status: entry.online ? 'online' : 'offline', capabilities: [], approvalStatus: 'approved',
+                        owner: own?.owner || '', brandName: own?.brandName || '', logo_url: own?.logo_url || ''
+                    };
+                }
                 state.agents = next;
+                if (pendingAgentLink) {
+                    const id = pendingAgentLink;
+                    if (Object.hasOwn(next, id) || agentRegistryReady) {
+                        pendingAgentLink = null;
+                        try { sessionStorage.removeItem('ywmRequestedAgent'); } catch {}
+                        if (Object.hasOwn(next, id)) { selectAgent(id); return; }
+                        state.currentAgentId = null; state.currentSessionId = null;
+                        showToast('目标智能体不可用或无权访问，请选择其他智能体', 'warning');
+                        renderChat();
+                    }
+                }
                 saveState();
                 renderAgents();
                 renderGroups(); // 群卡片成员名/在线数依赖 agent 列表
                 renderSessions(); // 列表头像角标跟随状态刷新
+                refreshAgentAvatars();
                 updateInputState();
                 if (!state.currentAgentId && list.length > 0) {
                     renderChat();
@@ -4486,6 +5791,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 } else {
                     renderChatHeader();
                 }
+                scheduleTeamRender();
             }
 
             function handleAgentEvent(params) {
@@ -4496,20 +5802,22 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     agent.online = true;
                     agent.busy = false;
                     state.agents[agentId] = agent;
-                    showToast('智能体 上线：' + agentDisplayName(agent), 'success');
+                    showToast('智能体上线：' + agentDisplayName(agent), 'success');
                 } else if (params.event === 'unregister' || params.event === 'offline') {
                     if (state.agents[agentId]) {
                         state.agents[agentId].online = false;
                         state.agents[agentId].busy = false;
-                        showToast('智能体 离线：' + agentDisplayName(state.agents[agentId]), 'warning');
+                        showToast('智能体离线：' + agentDisplayName(state.agents[agentId]), 'warning');
                     }
                 }
                 saveState();
                 renderAgents();
                 renderGroups();
                 renderSessions(); // 列表头像角标实时跟随上下线
+                refreshAgentAvatars(agentId);
                 renderChatHeader(); // 当前对话头部状态同步
                 updateInputState(); // 离线提示/占位文案同步
+                scheduleTeamRender();
             }
 
             function handleTaskProgress(params) {
@@ -4526,10 +5834,12 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                         const s = state.sessions[key]?.[params.session_id];
                         if (s) { session = s; ownerKey = key; break; }
                     }
-                    if (!session) return;
-                    if (session.messages.some(m => m.taskId === taskId)) return; // 已有该任务消息（如对账取回过）不重建
-                    const msgId = generateId();
-                    appendMessage(session, {
+                    if (!session) { requestServerSync(params.session_id); return; }
+                    if (session.messages.some(m => m.role === 'assistant' && m.taskId === taskId && m.done && m.__server)) return; // 已有该任务消息（如对账取回过）不重建
+                    const existing = session.messages.find(m => m.role === 'assistant' && m.taskId === taskId);
+                    const msgId = existing?.id || generateId();
+                    if (existing) { existing.done = false; delete existing.errorText; }
+                    else appendMessage(session, {
                         id: msgId, role: 'assistant', taskId,
                         agentId: params.group_id ? null : (params.agent_id || null),
                         groupId: params.group_id || null,
@@ -4537,7 +5847,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     });
                     task = {
                         taskId, messageId: msgId, agentId: ownerKey, sessionId: params.session_id,
-                        groupId: params.group_id || null, done: false, adopted: true,
+                        groupId: params.group_id || null, done: false, adopted: true, accepted: true,
                         // 运行模板步骤（run-xxx:n[#m]）：按 run_id 家族取消（task.cancel 传前缀）
                         baseTaskId: /^run-[a-z0-9]+:/.test(taskId) ? taskId.replace(/:.*$/, '') : undefined,
                         startTime: Date.now(), lastActivity: Date.now()
@@ -4614,9 +5924,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     notifyTaskCompletion(task, params, durationMs);
                     // 补齐窗口期丢的 chunk：断线间隙 / 刷新恢复 / 多端收养（加入晚于任务起点），
                     // 任务结束落库后向服务端对账，取回完整消息
-                    if (task.recovered || task.adopted || (task.startTime || 0) < lastDisconnectAt) {
-                        void syncSessionFromServer(session);
-                    }
+                    requestServerSync(session.id);
                     // 修复：done 路径之前不刷输入态——typing 指示器卡住、sendBtn 不解禁
                     syncChatChrome();
                 }
@@ -4630,15 +5938,9 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 let changed = false;
                 for (const [taskId, task] of pendingTasks) {
                     if (task.done || task.waitingForInput || now - task.lastActivity <= TASK_STALE_MS) continue;
-                    task.done = true;
-                    pendingTasks.delete(taskId);
+                    task.lastActivity = now;
+                    requestServerSync(task.sessionId);
                     changed = true;
-                    const session = state.sessions[task.agentId]?.[task.sessionId];
-                    if (session) {
-                        updateAssistantMessage(session, task.messageId,
-                            { type: 'error', text: '任务中断：长时间未收到响应' }, true,
-                            Date.now() - (task.startTime || task.lastActivity));
-                    }
                 }
                 if (changed) syncChatChrome();
             }, 10_000);
@@ -4742,7 +6044,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             /* C1 会话级 capability 快照：key = agentId + '\n' + sessionId。
                仅存内存层（session 关闭/删除即清理），同 type/name 与全局层冲突时会话层优先。 */
             const sessionCapabilities = new Map();
-            // C7：session 打开后等待项目技能加载；15s 未收到会话级快照视为该 智能体 不做分阶段上报
+            // C7：session 打开后等待项目技能加载；15s 未收到会话级快照视为该智能体不做分阶段上报
             let sessionCapLoading = false;
             let sessionCapTimer = null;
 
@@ -4772,7 +6074,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             // 技能加载,不该转圈;超时记空快照,避免同一会话反复白转。
             function beginSessionCapLoading(session) {
                 if (sessionCapTimer) { clearTimeout(sessionCapTimer); sessionCapTimer = null; }
-                if (!session) { sessionCapLoading = false; renderChatHeader(); return; }
+                if (!session || state.agents[session.agentId]?.digital) { sessionCapLoading = false; renderChatHeader(); return; }
                 const taskInFlight = [...pendingTasks.values()].some(t => t.sessionId === session.id && !t.done);
                 sessionCapLoading = taskInFlight && !sessionCapabilities.has(sessionCapKey(session.agentId, session.id));
                 if (sessionCapLoading) {
@@ -4972,18 +6274,22 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             async function doSendMessage() {
                 const text = els.messageInput.value.trim();
                 const files = [...composerFiles];
-                const sentDraftKey = composerKey;
+                let sentDraftKey = composerKey;
                 const sentUserId = state.user?.id;
                 if (!text && files.length === 0) return;
-                const session = getCurrentSession();
+                let session = conversationView();
                 if (!session) return;
                 if (!ws || ws.readyState !== WebSocket.OPEN) {
                     showToast('连接已断开，无法发送', 'error');
                     return;
                 }
                 const agent = state.agents[session.agentId];
+                if (!agent && !groupFromKey(session.agentId)) {
+                    showToast('该智能体暂不可用，草稿已保留', 'warning');
+                    return;
+                }
                 if (agent && !agent.online) {
-                    showToast('智能体 不在线，无法发送', 'warning');
+                    showToast('智能体不在线，无法发送', 'warning');
                     return;
                 }
                 // 群聊缺 @ 提前拦截，避免用户消息落库后再回滚
@@ -4991,6 +6297,44 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     parseGroupMentions(text, groupFromKey(session.agentId)).length === 0) {
                     showToast('群聊请 @成员 或 @全体 后发送', 'warning');
                     return;
+                }
+
+                if (session.isDraft) {
+                    const view = session;
+                    try {
+                        const id = await createSessionRemote(view.agentId, autoTitle(text || files[0]?.name || '新对话'));
+                        if (state.user?.id !== sentUserId) return;
+                        session = getSessionsForAgent(view.agentId)[id];
+                        const nextDraftKey = draftKey(sentUserId, view.agentId, id);
+                        drafts.write(nextDraftKey, { text, files });
+                        drafts.delete(sentDraftKey);
+                        if (composerKey === sentDraftKey) { composerKey = nextDraftKey; composerVersion++; }
+                        sentDraftKey = nextDraftKey;
+                        if (state.currentAgentId === view.agentId && !state.currentSessionId) state.currentSessionId = id;
+                        if (workspaceView === 'home' && state.currentAgentId === view.agentId && state.currentSessionId === id) {
+                            setWorkspaceView('chat');
+                            renderChat(false, true);
+                        }
+                        saveState();
+                        if (view.workdir) { session.pendingWorkdir = view.workdir; saveSessionState(view.agentId); }
+                        renderSessions(); renderSessionMenu(); renderChatHeader();
+                    } catch (error) {
+                        showToast('准备会话失败：' + (error.message || error) + '。草稿已保留。', 'error');
+                        return;
+                    }
+                }
+
+                if (session.pendingWorkdir) {
+                    try {
+                        await rpcCall('session.set_workdir', { id: session.id, workdir: session.pendingWorkdir });
+                        session.workdir = session.pendingWorkdir;
+                        delete session.pendingWorkdir;
+                        saveSessionState(session.agentId);
+                        renderChatHeader();
+                    } catch (error) {
+                        showToast('工作目录未能绑定，请重试发送：' + (error.message || error) + '。草稿已保留。', 'error');
+                        return;
+                    }
                 }
 
                 let uploaded = [];
@@ -5075,12 +6419,22 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             // 任务派发：doSendMessage 正常发送与 regenerateReply 重试共用。
             // 前置条件：用户消息已在 session.messages 里、连接与在线校验由调用方完成。
             async function dispatchTask(session, text, metadata, userMsgId) {
+                metadata = { ...metadata, client_message_id: userMsgId };
+                const userMessage = session.messages.find(m => m.id === userMsgId);
+                const markSubmitting = taskId => {
+                    if (userMessage && !userMessage.__server) {
+                        userMessage.taskId = taskId; inFlightUserMessages.add(userMessage.id);
+                    }
+                    invalidateSession(session.id);
+                    saveSessionState(session.agentId);
+                };
                 const group = groupFromKey(session.agentId);
                 if (group) {
                     // ---- 群聊路径：@mentions 路由，网关立即返回 fan-out 出的 task_ids ----
                     const mentions = parseGroupMentions(text, group);
                     if (mentions.length === 0) return; // 调用方已前置校验，这里防御
                     const baseTaskId = generateId();
+                    markSubmitting(baseTaskId);
                     let taskIds;
                     try {
                         const res = await rpcCall('task.create', {
@@ -5093,6 +6447,8 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                             metadata: Object.keys(metadata).length ? metadata : undefined
                         }, 30000);
                         taskIds = (res.task_ids && res.task_ids.length) ? res.task_ids : [baseTaskId];
+                        if (userMessage) inFlightUserMessages.delete(userMessage.id);
+                        invalidateSession(session.id);
                         if (res.skipped_offline && res.skipped_offline.length) {
                             const names = res.skipped_offline.map(id => {
                                 const a = state.agents[id];
@@ -5101,6 +6457,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                             showToast('已跳过离线成员：' + names, 'warning');
                         }
                     } catch (e) {
+                        if (userMessage) inFlightUserMessages.delete(userMessage.id);
                         appendMessage(session, {
                             id: generateId(), role: 'assistant', agentId: null, taskId: baseTaskId,
                             chunks: [], done: true, errorText: e.message || String(e), createdAt: Date.now()
@@ -5111,6 +6468,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     }
                     session.messageCount = (session.messageCount ?? 0) + (taskIds.length - 1);
                     taskIds.forEach(tid => {
+                        if (session.messages.some(m => m.role === 'assistant' && m.taskId === tid)) return;
                         const mid = generateId();
                         appendMessage(session, {
                             id: mid, role: 'assistant', taskId: tid, agentId: null,
@@ -5120,7 +6478,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                             taskId: tid, messageId: mid,
                             agentId: session.agentId, sessionId: session.id,
                             groupId: group.id, baseTaskId,
-                            done: false, startTime: Date.now(), lastActivity: Date.now()
+                            done: false, accepted: true, startTime: Date.now(), lastActivity: Date.now()
                         });
                     });
                     showTyping();
@@ -5132,6 +6490,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 }
 
                 const taskId = generateId();
+                markSubmitting(taskId);
                 const assistantMsgId = generateId();
                 appendMessage(session, {
                     id: assistantMsgId,
@@ -5144,7 +6503,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 });
                 pendingTasks.set(taskId, {
                     taskId, messageId: assistantMsgId,
-                    agentId: session.agentId, sessionId: session.id, done: false,
+                    agentId: session.agentId, sessionId: session.id, done: false, userMessageId: userMsgId,
                     startTime: Date.now(), lastActivity: Date.now()
                 });
                 showTyping();
@@ -5169,46 +6528,30 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 });
             }
 
-            function stopCurrentTask() {
-                // 断线时 task.cancel 发不出去，本地标"已取消"是假的——直接拒绝操作
-                if (!ws || ws.readyState !== WebSocket.OPEN) {
-                    showToast('连接已断开，无法取消任务', 'error');
-                    return;
+            async function stopCurrentTask() {
+                const session = getCurrentSession();
+                if (!session) return;
+                if (!wsConnected) { showToast('连接已断开，无法取消任务', 'error'); return; }
+                const tasks = [...pendingTasks.values()].filter(t => !t.done && !t.cancelling &&
+                    t.agentId === session.agentId && t.sessionId === session.id);
+                const requests = new Map();
+                for (const task of tasks) {
+                    task.cancelling = true;
+                    const family = task.groupId ? task.baseTaskId || task.taskId.replace(/(?:#.*|:.*)$/, '') : task.taskId;
+                    if (!requests.has(family)) requests.set(family, task);
                 }
-                let changed = false;
-                const cancelledGroups = new Set();
-                for (const [taskId, task] of pendingTasks) {
-                    if (task.done) continue;
-                    if (task.groupId) {
-                        // 群任务按家族取消：同 baseTaskId 只发一次群级 task.cancel。
-                        // base 缺失（他端发起收养来的 fan-out 任务）退化用去掉 # 派生后缀的 id
-                        const familyId = task.baseTaskId || taskId.replace(/#\w+$/, '');
-                        if (cancelledGroups.has(familyId)) continue;
-                        cancelledGroups.add(familyId);
-                        send({
-                            jsonrpc: '2.0',
-                            method: 'task.cancel',
-                            params: { group_id: task.groupId, task_id: familyId, session_id: task.sessionId },
-                            id: generateId()
-                        });
-                    } else {
-                        send({
-                            jsonrpc: '2.0',
-                            method: 'task.cancel',
-                            params: { agent_id: task.agentId, task_id: taskId, session_id: task.sessionId },
-                            id: generateId()
-                        });
+                syncChatChrome();
+                await Promise.all([...requests].map(async ([taskId, task]) => {
+                    try {
+                        await rpcCall('task.cancel', { task_id: taskId, session_id: session.id,
+                            ...(task.groupId ? { group_id: task.groupId } : { agent_id: task.agentId }) });
+                        requestServerSync(session.id);
+                    } catch (e) {
+                        for (const entry of tasks) if (pendingTasks.has(entry.taskId)) entry.cancelling = false;
+                        showToast('停止失败：' + e.message, 'error');
                     }
-                    const session = state.sessions[task.agentId]?.[task.sessionId];
-                    if (session) {
-                        updateAssistantMessage(session, task.messageId, { type: 'error', text: '已取消' }, true,
-                            Date.now() - (task.startTime || task.lastActivity));
-                    }
-                    task.done = true;
-                    pendingTasks.delete(taskId);
-                    changed = true;
-                }
-                if (changed) syncChatChrome();
+                }));
+                syncChatChrome();
             }
 
             /* ---------- login & events ---------- */
@@ -5235,6 +6578,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     // 换账号登录：清掉上一账号的本地缓存（会话/群组/智能体），
                     // 否则同浏览器切换账号会把别人的会话串显进来
                     const prevUserId = state.user?.id;
+                    if (prevUserId !== data.user.id) resetPeople();
                     state.token = data.token;
                     state.user = data.user;
                     if (prevUserId && prevUserId !== data.user.id) {
@@ -5292,6 +6636,17 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
             overlayObserver.observe(document.body, { subtree: true, attributeFilter: ['class'] });
 
             function setupEvents() {
+                people.mount(document);
+                directChat.mount(document);
+                document.getElementById('inboxFilter').addEventListener('click', event => {
+                    const kind = event.target.closest('[data-inbox]')?.dataset.inbox;
+                    if (!['all', 'digital', 'human', 'private'].includes(kind)) return;
+                    inboxKind = kind; renderSessions();
+                });
+                // 失效的自定义品牌图片退回首字标识，不影响人物头像。
+                document.addEventListener('error', e => {
+                    if (e.target?.classList?.contains('agent-brand-image')) e.target.hidden = true;
+                }, true);
                 els.loginBtn.addEventListener('click', login);
                 // 网关开启统一认证时展示入口（AAM 优先于 OIDC，互斥展示一个入口；失败静默保持账号密码登录）
                 let ssoLoginHref = '/auth/oidc/login';
@@ -5378,6 +6733,13 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 });
 
                 els.menuToggle.addEventListener('click', () => setSidebarOpen(!els.sidebar.classList.contains('open')));
+                document.getElementById('offlineAgentDetails').addEventListener('click', () => openAgentDrawer(state.currentAgentId));
+                document.getElementById('offlinePickAgent').addEventListener('click', () => {
+                    switchSidebarSection('agents');
+                    state.sidebarCollapsed = false;
+                    applySidebarCollapsed();
+                    setSidebarOpen(true);
+                });
                 // 抽屉打开时点击遮罩空白处关闭（遮罩是 #app::after，命中时 target 为 #app）
                 document.getElementById('app').addEventListener('click', (e) => {
                     if (e.target.id === 'app' && document.body.classList.contains('sidebar-open')) {
@@ -5442,19 +6804,15 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                 els.clearChatBtn.addEventListener('click', clearCurrentSession);
                 els.deleteSessionBtn.addEventListener('click', deleteCurrentSession);
                 document.getElementById('newChatBtn').addEventListener('click', newSession);
-                const showDashboard = () => {
-                    state.currentAgentId = null;
-                    state.currentSessionId = null;
-                    saveState();
-                    renderSessions();
-                    renderChat();
-                    syncChatChrome();
-                    setSidebarOpen(false);
-                };
-                document.getElementById('homeBtn').addEventListener('click', showDashboard);
-                document.getElementById('dashboardBtn').addEventListener('click', showDashboard);
+                document.getElementById('discardDraftBtn').addEventListener('click', discardLocalDraft);
+                document.getElementById('homeBtn').addEventListener('click', goHome);
+                document.getElementById('dashboardBtn').addEventListener('click', goHome);
+                bindTeamHomeEvents();
                 document.getElementById('agentDetailsBtn').addEventListener('click', () => openAgentDrawer(state.currentAgentId));
                 const actionMenu = document.getElementById('chatActionsMenu');
+                actionMenu.addEventListener('toggle', () => {
+                    document.getElementById('discardDraftBtn').hidden = !hasUnsentDraft();
+                });
                 actionMenu.addEventListener('click', e => {
                     if (e.target.closest('button')) actionMenu.open = false;
                 });
@@ -5631,6 +6989,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                         applySidebarCollapsed();
                     }
                     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
+                        if (directChat.activePeer) return;
                         e.preventDefault();
                         if (state.currentAgentId) newSession();
                     }
@@ -5671,26 +7030,34 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                     if (e.target === els.paletteOverlay) closePalette();
                 });
 
-                els.dashPickAgent.addEventListener('click', () => {
-                    const first = Object.values(state.agents).find(a => a.online);
-                    if (first) selectAgent(first.id);
-                });
-                els.dashPalette.addEventListener('click', openPalette);
 
                 window.addEventListener('storage', e => {
-                    if (e.key === STORAGE_KEY || (e.key && e.key.startsWith(SESSIONS_PREFIX))) {
-                        // 本页有在途任务时跳过：另一标签的磁盘态可能滞后于防抖写盘，
-                        // 整体替换 state 会截断正在流式的 chunks；任务结束后的
-                        // syncSessionFromServer 会向服务端对账补全，无需此刻同步
-                        if ([...pendingTasks.values()].some(t => !t.done)) return;
-                        state = loadState();
-                        applySettings();
-                        applySidebarCollapsed();
-                        renderAgents();
-                        renderSessions();
-                        renderChat();
+                    if (e.key !== STORAGE_KEY) return;
+                    const cached = loadState();
+                    if (cached.user?.id !== state.user?.id || cached.token !== state.token) {
+                        saveComposer(); sessionSyncEpoch++;
+                        pendingTasks.clear(); pendingRequests.clear(); loadedSessions.clear(); sessionSyncFailures.clear(); sessionInfoFailures.clear(); inFlightUserMessages.clear(); directoryVersion = null;
+                        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+                        if (ws) { ws.onclose = null; ws.close(); ws = null; }
+                        wsConnected = false;
+                        resetPeople();
+                        for (const rpc of pendingRpc.values()) rpc.reject(new Error('登录状态已改变'));
+                        pendingRpc.clear();
+                        state = cached;
+                        resetTaskSummaries();
+                        presetCache = { userId: null, map: {} };
+                        closeDrawer();
+                        workspaceView = state.workspaceView || (state.currentAgentId ? 'chat' : 'home');
+                        composerKey = null;
+                        renderAgents(); renderGroups(); renderSessions(); renderChat();
+                        connect();
+                    } else {
+                        state.settings = cached.settings;
                     }
+                    applySettings();
                 });
+                window.addEventListener('focus', maybeRefreshOnFocus);
+                window.addEventListener('online', () => { if (wsConnected) requestServerSync(); else connect(); });
             }
 
             // 移动端侧栏抽屉开关：同步 body.sidebar-open 驱动遮罩样式
@@ -5713,12 +7080,15 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
 
             // 飞书式一级导航：rail 图标 ↔ 侧栏分区面板互斥切换
             function switchSidebarSection(section) {
-                if (!['sessions', 'agents', 'groups'].includes(section)) section = 'sessions';
+                if (!['sessions', 'directory', 'agents', 'groups'].includes(section)) section = 'sessions';
                 state.sidebarSection = section;
                 saveState();
                 document.querySelectorAll('#sideRail .rail-item[data-section]').forEach(b =>
-                    b.classList.toggle('active', b.dataset.section === section));
-                const panels = { sessions: 'panelSessions', agents: 'panelAgents', groups: 'panelGroups' };
+                    { b.classList.toggle('active', b.dataset.section === section);
+                      if (b.dataset.section === section) b.setAttribute('aria-current', 'page');
+                      else b.removeAttribute('aria-current'); });
+                const panels = { sessions: 'panelSessions', directory: 'panelDirectory', agents: 'panelAgents', groups: 'panelGroups' };
+                if (section === 'directory') people.render();
                 Object.values(panels).forEach(id => {
                     const el = document.getElementById(id);
                     if (el) el.classList.toggle('active', id === panels[section]);
@@ -5738,18 +7108,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                         renderSessions();
                     }
                 }, 400);
-                // 先用 localStorage 里持久化的 pendingTasks 精确恢复（标 errorText），
-                // 再把剩下的未完成 assistant 消息兜底标 done——localStorage 没命中
-                // 的情况（清缓存、换设备）UI 上至少不会无限 typing。
                 recoverPendingTasks();
-                Object.values(state.sessions).forEach(byAgent =>
-                    Object.values(byAgent).forEach(s =>
-                        s.messages.forEach(m => {
-                            if (m.role === 'assistant' && !m.done) {
-                                m.done = true;
-                                if (!m.errorText) m.errorText = '任务未完成（页面中断）';
-                            }
-                        })));
                 applySettings();
                 applySidebarCollapsed();
                 switchSidebarSection(state.sidebarSection);
@@ -5768,6 +7127,7 @@ import { draftKey, isCompositionKey, DraftStore, indexedDraftPersistence } from 
                         renderTaskStatus();
                     }
                 }, 1000);
+                setInterval(() => { if (!document.hidden) { requestServerSync(); requestTaskSummarySync(); } }, SYNC_FALLBACK_MS);
                 // 心跳等相对时间标签每分钟刷新一次
                 setInterval(() => {
                     if (document.hidden) return; // 后台标签页不空转，回前台事件会触发别的刷新兜底

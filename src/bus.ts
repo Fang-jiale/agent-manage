@@ -9,11 +9,13 @@
 //   ywm:users        — 广播：用户通知 / pending 响应 / agent 列表变更
 
 import { createClient } from "redis";
+import crypto from "node:crypto";
 import * as proto from "./protocol.ts";
 import { logger } from "./util.ts";
 
 export interface RegisteredAgent {
   id: string;
+  peer_identity?: string;
   owner_id: string;
   name: string;
   status: string;
@@ -26,7 +28,11 @@ export interface RegisteredAgent {
 }
 
 export type BusEnvelope =
-  | { kind: "agent_msg"; agent_id: string; msg: proto.Message }
+  | { kind: "peer_msg"; agent_id: string; identity: string; msg: proto.Message }
+  | { kind: "agent_msg"; agent_id: string; msg: proto.Message; src?: string }
+  | { kind: "task_progress"; agent_id: string; value: proto.ProgressValue }
+  | { kind: "task_responded"; owner_id: string; params: proto.TaskRespondParams; src?: string }
+  | { kind: "task_cancel"; owner_id: string; params: proto.TaskCancelParams; is_admin: boolean }
   | { kind: "user_msg"; owner_id: string; msg: proto.Message; src?: string }
   | { kind: "pending"; req_id: string; msg: proto.Message }
   | { kind: "agents_changed"; src?: string }
@@ -35,7 +41,11 @@ export type BusEnvelope =
   | { kind: "agent_approval"; agent_id: string; status: string; src?: string };
 
 export interface BusHandlers {
-  onAgentMessage(agentID: string, msg: proto.Message): void;
+  onPeerMessage?(agentID: string, identity: string, msg: proto.Message): void;
+  onAgentMessage(agentID: string, msg: proto.Message, sourceInstance?: string): void;
+  onTaskProgress?(agentID: string, value: proto.ProgressValue): void;
+  onTaskResponded?(ownerID: string, params: proto.TaskRespondParams): void;
+  onTaskCancel?(ownerID: string, params: proto.TaskCancelParams, isAdmin: boolean): void;
   onUserMessage(ownerID: string, msg: proto.Message): void;
   onPendingResponse(reqID: string, msg: proto.Message): void;
   onAgentsChanged(): void;
@@ -108,7 +118,11 @@ export class Bus {
       return;
     }
     switch (env.kind) {
-      case "agent_msg": this.handlers.onAgentMessage(env.agent_id, env.msg); break;
+      case "peer_msg": this.handlers.onPeerMessage?.(env.agent_id, env.identity, env.msg); break;
+      case "agent_msg": this.handlers.onAgentMessage(env.agent_id, env.msg, env.src); break;
+      case "task_progress": this.handlers.onTaskProgress?.(env.agent_id, env.value); break;
+      case "task_responded": this.handlers.onTaskResponded?.(env.owner_id, env.params); break;
+      case "task_cancel": this.handlers.onTaskCancel?.(env.owner_id, env.params, env.is_admin); break;
       case "user_msg": this.handlers.onUserMessage(env.owner_id, env.msg); break;
       case "pending": this.handlers.onPendingResponse(env.req_id, env.msg); break;
       case "agents_changed": this.handlers.onAgentsChanged(); break;
@@ -170,9 +184,143 @@ export class Bus {
 
   // ---- 发布 ----
 
+  async sendToPeer(instanceID: string, agentID: string, identity: string, msg: proto.Message): Promise<void> {
+    await this.pub.publish(this.chInstance(instanceID),
+      JSON.stringify({ kind: "peer_msg", agent_id: agentID, identity, msg } satisfies BusEnvelope));
+  }
+
   async sendToAgent(instanceID: string, agentID: string, msg: proto.Message): Promise<void> {
     await this.pub.publish(this.chInstance(instanceID),
-      JSON.stringify({ kind: "agent_msg", agent_id: agentID, msg } satisfies BusEnvelope));
+      JSON.stringify({ kind: "agent_msg", agent_id: agentID, msg, src: this.instanceID } satisfies BusEnvelope));
+  }
+
+  async sendTaskProgress(instanceID: string, agentID: string, value: proto.ProgressValue): Promise<void> {
+    await this.pub.publish(this.chInstance(instanceID),
+      JSON.stringify({ kind: "task_progress", agent_id: agentID, value } satisfies BusEnvelope));
+  }
+
+  async publishTaskResponded(ownerID: string, params: proto.TaskRespondParams): Promise<void> {
+    await this.pub.publish(this.chUsers(), JSON.stringify({ kind: "task_responded", owner_id: ownerID, params, src: this.instanceID } satisfies BusEnvelope));
+  }
+
+  async publishTaskCancel(ownerID: string, params: proto.TaskCancelParams, isAdmin: boolean): Promise<void> {
+    await this.pub.publish(this.chUsers(), JSON.stringify({ kind: "task_cancel", owner_id: ownerID, params, is_admin: isAdmin } satisfies BusEnvelope));
+  }
+
+  private sessionKey(ownerID: string, sessionID: string): string {
+    return `${this.prefix}:session:${encodeURIComponent(ownerID)}:${encodeURIComponent(sessionID)}`;
+  }
+
+  private ownerTasksKey(ownerID: string): string {
+    return `${this.prefix}:owner-tasks:${encodeURIComponent(ownerID)}`;
+  }
+
+  async setOwnerTaskSummary(ownerID: string, task: proto.TaskSummary, expiresAt: number): Promise<void> {
+    const index = this.ownerTasksKey(ownerID);
+    const key = `${index}:task:${encodeURIComponent(task.task_id)}`;
+    const ttlMs = Math.max(1, expiresAt - Date.now());
+    // Extend, never shorten, the owner's index lease when tasks have different
+    // timeouts. Scores let reads prune expired tasks without scanning Redis.
+    await this.pub.eval(
+      "redis.call('set', KEYS[1], ARGV[1], 'PX', ARGV[2]); " +
+      "redis.call('zadd', KEYS[2], ARGV[3], KEYS[1]); " +
+      "if redis.call('pttl', KEYS[2]) < tonumber(ARGV[4]) then redis.call('pexpire', KEYS[2], ARGV[4]) end; return 1",
+      { keys: [key, index], arguments: [JSON.stringify(task), String(ttlMs), String(expiresAt), String(ttlMs + 3_600_000)] },
+    );
+  }
+
+  async removeOwnerTaskSummary(ownerID: string, taskID: string): Promise<void> {
+    const index = this.ownerTasksKey(ownerID);
+    const key = `${index}:task:${encodeURIComponent(taskID)}`;
+    await this.pub.multi().del(key).zRem(index, key).exec();
+  }
+
+  async listOwnerTaskSummaries(ownerID: string): Promise<proto.TaskSummary[]> {
+    const index = this.ownerTasksKey(ownerID);
+    const results = await this.pub.multi().zRemRangeByScore(index, "-inf", Date.now()).zRange(index, 0, -1).exec();
+    const keys = results[1] as unknown as string[];
+    if (!keys.length) return [];
+    const summaries: proto.TaskSummary[] = [];
+    const stale: string[] = [];
+    // Bound individual Redis requests; only small per-owner metadata is read.
+    for (let offset = 0; offset < keys.length; offset += 200) {
+      const batch = keys.slice(offset, offset + 200);
+      const values = await this.pub.mGet(batch);
+      values.forEach((raw, i) => {
+        if (!raw) { stale.push(batch[i]); return; }
+        try { summaries.push(JSON.parse(raw) as proto.TaskSummary); }
+        catch { stale.push(batch[i]); }
+      });
+    }
+    if (stale.length) await this.pub.zRem(index, stale);
+    return summaries;
+  }
+
+  // A short distributed mutation lock complements each Hub's local write queue.
+  // All gateways use it for starts, final writes, clear and delete.
+  async withSessionLock<T>(ownerID: string, sessionID: string, fn: () => Promise<T>): Promise<T> {
+    const key = `${this.sessionKey(ownerID, sessionID)}:lock`;
+    const token = crypto.randomUUID();
+    const deadline = Date.now() + 10_000;
+    while (!(await this.pub.set(key, token, { NX: true, PX: 30_000 }))) {
+      if (Date.now() >= deadline) throw new Error("session is busy");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    let renewalError: unknown;
+    const renew = setInterval(() => {
+      void this.pub.eval("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], 30000) else return 0 end", { keys: [key], arguments: [token] })
+        .then((renewed) => { if (renewed !== 1) renewalError = new Error("session lock expired"); })
+        .catch((e) => { renewalError = e; });
+    }, 10_000);
+    renew.unref();
+    try {
+      const result = await fn();
+      if (renewalError) throw renewalError;
+      return result;
+    }
+    finally {
+      clearInterval(renew);
+      await this.pub.eval("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end", { keys: [key], arguments: [token] });
+    }
+  }
+
+  async setSessionTask(ownerID: string, task: proto.ActiveSessionTask, expiresAt: number): Promise<void> {
+    const base = this.sessionKey(ownerID, task.session_id);
+    const key = `${base}:task:${encodeURIComponent(task.task_id)}`;
+    const ttl = Math.max(1, Math.ceil((expiresAt - Date.now()) / 1000));
+    await this.pub.multi().set(key, JSON.stringify({ task, expiresAt }), { EX: ttl })
+      .sAdd(`${base}:tasks`, key).expire(`${base}:tasks`, ttl + 3600).exec();
+  }
+
+  async removeSessionTask(ownerID: string, sessionID: string, taskID: string): Promise<void> {
+    const base = this.sessionKey(ownerID, sessionID);
+    const key = `${base}:task:${encodeURIComponent(taskID)}`;
+    await this.pub.multi().del(key).sRem(`${base}:tasks`, key).exec();
+  }
+
+  async hasSessionTasks(ownerID: string, sessionID: string): Promise<boolean> {
+    // An expired member can cause an extra full read, never a false unchanged response.
+    return (await this.pub.sCard(`${this.sessionKey(ownerID, sessionID)}:tasks`)) > 0;
+  }
+
+  async listSessionTasks(ownerID: string, sessionID: string): Promise<proto.ActiveSessionTask[]> {
+    const index = `${this.sessionKey(ownerID, sessionID)}:tasks`;
+    const keys = await this.pub.sMembers(index);
+    if (!keys.length) return [];
+    const values = await this.pub.mGet(keys);
+    const stale: string[] = [];
+    const tasks: proto.ActiveSessionTask[] = [];
+    values.forEach((raw, i) => {
+      try {
+        if (raw) {
+          const value = JSON.parse(raw) as { task: proto.ActiveSessionTask; expiresAt: number };
+          if (value.expiresAt > Date.now()) { tasks.push(value.task); return; }
+        }
+      } catch { /* discard expired or malformed snapshots */ }
+      stale.push(keys[i]);
+    });
+    if (stale.length) await this.pub.sRem(index, stale);
+    return tasks;
   }
 
   async publishUserMessage(ownerID: string, msg: proto.Message): Promise<void> {

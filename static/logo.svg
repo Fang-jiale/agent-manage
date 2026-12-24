@@ -1,18 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
   <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#34d399"/>
-      <stop offset="1" stop-color="#059669"/>
+    <linearGradient id="ribbon-field" x1="16" y1="4" x2="108" y2="128" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#188469"/>
+      <stop offset="1" stop-color="#075944"/>
     </linearGradient>
   </defs>
-  <rect width="64" height="64" rx="14" fill="url(#g)"/>
-  <g stroke="#fff" stroke-width="5" stroke-linecap="round">
-    <path d="M32 33 L16 18"/>
-    <path d="M32 33 L48 18"/>
-    <path d="M32 33 L32 50"/>
-  </g>
-  <circle cx="16" cy="18" r="5" fill="#fff"/>
-  <circle cx="48" cy="18" r="5" fill="#fff"/>
-  <circle cx="32" cy="50" r="5" fill="#fff"/>
-  <circle cx="32" cy="33" r="7" fill="#fff"/>
+  <rect width="128" height="128" rx="29" fill="url(#ribbon-field)"/>
+  <path d="M29 31H49L64 52L79 31H99L74 67V98H54V67L29 31Z" fill="#F5FFF9"/>
+  <path d="M79 31H99L74 67L64 52L79 31Z" fill="#B3EBD3"/>
+  <path d="M54 67L64 52L74 67L64 81L54 67Z" fill="#D9F8E9"/>
 </svg>

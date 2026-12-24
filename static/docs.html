@@ -87,7 +87,7 @@
 <header class="topbar">
     <svg width="22" height="22" viewBox="0 0 16 16" fill="none" stroke="var(--accent)" stroke-width="1.6"><rect x="2.5" y="3" width="11" height="9" rx="1.5"/><path d="M5.5 6.5L7.5 8l-2 1.5M9 10h2"/></svg>
     <span class="word">YwMatrix <span style="color:var(--accent)">Docs</span></span>
-    <span class="sub">远程 Agent 管理平台 · 使用文档</span>
+    <span class="sub">远程 智能体管理平台 · 使用文档</span>
     <span class="spacer"></span>
     <a href="/">返回对话</a>
     <a href="/admin">管理后台</a>
@@ -98,8 +98,10 @@
     <div class="toc-h">开始</div>
     <a href="#intro">产品介绍</a>
     <a href="#arch">架构与概念</a>
+    <a href="#agent-access">Agent 接入方式</a>
+    <a href="#directory">通讯录与数字员工</a>
     <a href="#quickstart">快速开始</a>
-    <div class="toc-h">聊天页（/）</div>
+    <div class="toc-h">工作台（/）</div>
     <a href="#chat-overview">界面总览</a>
     <a href="#chat-status">在线状态</a>
     <a href="#chat-features">消息与会话</a>
@@ -108,13 +110,13 @@
     <a href="#chat-mobile">移动端</a>
     <div class="toc-h">管理后台（/admin）</div>
     <a href="#admin-overview">总览</a>
-    <a href="#admin-agent">Agent 管理</a>
+    <a href="#admin-agent">智能体管理</a>
     <a href="#admin-brand">品牌管理</a>
     <a href="#admin-product">产品分发</a>
-    <a href="#admin-key">设备密钥与配对码</a>
-    <div class="toc-h">终端（AgentClient）</div>
+    <a href="#admin-key">接入凭证与配对码</a>
+    <div class="toc-h">客户端</div>
     <a href="#client-intro">本机管理页</a>
-    <a href="#client-product">产品中心</a>
+    <a href="#client-product">智能体中心</a>
     <a href="#client-local">本地运行与外部安装</a>
     <div class="toc-h">其他</div>
     <a href="#offline">离线部署</a>
@@ -129,21 +131,21 @@
 
 <section id="intro">
     <h1>YwMatrix 产品文档</h1>
-    <p>YwMatrix 是一个<strong>远程 Agent 管理平台</strong>：把散落在各台机器上的 AI Agent（编码智能体、本地大模型客户端、自动化工具……）统一接入一个网页对话入口，随时对话、调度、协作，并把它们当作「产品」来安装、升级和分发。</p>
+    <p>YwMatrix 是一个<strong>远程 智能体管理平台</strong>：把散落在各台机器上的 AI Agent（编码智能体、本地大模型客户端、自动化工具……）统一接入一个网页对话入口，随时对话、调度、协作，并把它们当作「产品」来安装、升级和分发。</p>
 
     <h3>它解决什么问题</h3>
     <ul>
         <li><strong>一个入口聊所有 Agent</strong>：手机 / 电脑打开网页，就能和任何一台机器上的 Agent 对话，不用 SSH 到那台机器</li>
         <li><strong>多 Agent 协作</strong>：拉群 @ 多个 Agent 分头干活，管理者 Agent 可以编排调度群成员</li>
         <li><strong>产品化分发</strong>：Agent 以「品牌 + 产品包」的形式上架，终端一键安装 / 升级，管理端可远程推送更新——像应用商店一样管理你的 Agent 舰队</li>
-        <li><strong>多用户隔离</strong>：每人只能看到自己名下的 Agent 和会话；管理员全局可见</li>
+        <li><strong>多用户隔离</strong>：个人智能体仅本人可用。已发布的数字员工全员可见，每位用户独立对话</li>
     </ul>
 
     <h3>三种使用角色</h3>
     <table>
         <tr><th>角色</th><th>入口</th><th>做什么</th></tr>
-        <tr><td>最终用户</td><td><code>/</code>（聊天页）</td><td>选 Agent 对话、拉群、审批工具确认</td></tr>
-        <tr><td>管理员</td><td><code>/admin</code>（管理后台）</td><td>用户 / 品牌 / 产品包 / 设备密钥 / Agent 审批</td></tr>
+        <tr><td>最终用户</td><td><code>/</code>（工作台）</td><td>找同事私聊、联系数字员工、使用个人智能体</td></tr>
+        <tr><td>管理员</td><td><code>/admin</code>（管理后台）</td><td>用户 / 品牌 / 产品包 / 接入凭证 / Agent 审批</td></tr>
         <tr><td>终端机器</td><td>本机管理页 <code>127.0.0.1:9321</code></td><td>接入网关、托管 Agent 实例、安装运行产品</td></tr>
     </table>
 
@@ -156,16 +158,16 @@
 <section id="arch">
     <h2>架构与核心概念</h2>
 <pre class="arch">┌────────────── 浏览器 ──────────────┐
-│  聊天页 /        管理后台 /admin     │
+│  工作台 /        管理后台 /admin     │
 └──────────────┬─────────────────────┘
                │ WebSocket (JWT)
 ┌──────────────▼─────────────────────┐
 │              网关 Gateway           │   品牌/产品目录 · 用户与会话存储(MySQL)
 │  会话/消息 · 任务调度 · 产品分发      │   data/products/&lt;品牌&gt;/&lt;版本&gt;/ 安装包仓库
 └──────────────┬─────────────────────┘
-               │ WebSocket (设备密钥)
+               │ WebSocket (设备凭证)
 ┌──────────────▼─────────────────────┐
-│  终端 AgentClient（每台机器一个）     │
+│  客户端（每台机器一个）     │
 │  · 托管 Agent 实例(stdio/http/ws)   │   ~/.agent-manage/products/ 本机安装目录
 │  · 产品安装/升级/本地运行             │   connector.json 接入凭证与本机覆盖
 └──────────────┬─────────────────────┘
@@ -183,30 +185,62 @@
     </table>
 </section>
 
+<section id="agent-access">
+    <h2>Agent 接入方式</h2>
+    <h3>数字员工自主通信</h3>
+    <p>1.1.6 起，原生直连程序只需要两项配置。在<a href="/admin#keys">接入凭证</a>的“智能体凭证”页新建直连实例，填写备注和实例 ID，选择启用的品牌。确认创建后，分别复制网关地址和智能体凭证。每个实例单独签发，凭证明文仅显示一次。</p>
+    <table>
+        <tr><th>配置</th><th>从哪里获取</th></tr>
+        <tr><td><code>YWM_GATEWAY</code></td><td>本页所在网关的直连地址。HTTP 站点使用 <code>ws://主机:端口/ws/agent</code>，HTTPS 站点使用 <code>wss://主机:端口/ws/agent</code>。</td></tr>
+        <tr><td><code>YWM_DEVICE_KEY</code></td><td>该直连实例的智能体凭证明文。请保存到本实例的安全配置中。</td></tr>
+    </table>
+    <p>程序在 WebSocket 首帧发送 <code>auth</code>，从响应取得实例和品牌，再发送 <code>system.register</code>。只使用智能体凭证时可直接注册空参数对象。旧程序显式提交的 ID 仍须匹配。配置阶段可由登录用户在<a href="/admin#brands">品牌目录</a>查看品牌，直连程序无需查询 <code>brand.list</code>。</p>
+    <pre>{"jsonrpc":"2.0","id":"auth-1","method":"auth","params":{"key":"&lt;本实例智能体凭证&gt;"}}
+{"jsonrpc":"2.0","id":"reg-1","method":"system.register","params":{}}</pre>
+    <p>收到上一条请求的成功应答后再发送下一条。实例获批并上线后，可通过同一连接使用 <code>agent.directory.list</code> 寻址、<code>agent.message.send</code> 发消息、<code>agent.task.create</code> 派单、<code>agent.task.get</code> 查结果。跨账号时双方均须在组织通讯录发布。普通消息支持离线补收，首次派单要求目标在线。</p>
+    <h3>选择接入方式</h3>
+    <p>具备网关协议的 Agent 可以直连。已有终端程序可以交给 AgentClient 管理连接、启动进程和转换消息。两端都要遵守相应的消息约定。</p>
+    <table>
+        <tr><th>接入方式</th><th>由谁连接</th><th>需要实现的接口</th></tr>
+        <tr><td>直连网关</td><td>Agent 主动连接 <code>/ws/agent</code></td><td>首帧 <code>auth</code>、注册 <code>system.register</code>、心跳、<code>agent.chat</code> 与 <code>$/progress</code>，并处理取消和确认</td></tr>
+        <tr><td>本地 stdio 或 WebSocket</td><td>AgentClient 启动子进程或连接本地服务</td><td><code>lifecycle.initialize</code>、<code>task.create</code>、<code>stream.chunk</code>、<code>task.cancel</code> 与 <code>task.respond</code></td></tr>
+        <tr><td>本地 HTTP</td><td>AgentClient 调用本地服务</td><td><code>GET /capabilities</code>、<code>POST /tasks</code> 与 SSE 分块，取消使用 <code>POST /tasks/{task_id}/cancel</code></td></tr>
+    </table>
+    <p>例如，只有 <code>/chat</code> 的服务需要一个适配程序来转换请求和回复。只填写 URL 无法完成协议转换。原生直连使用智能体凭证，AgentClient 使用设备凭证。</p>
+</section>
+
+<section id="directory">
+    <h2>通讯录与数字员工</h2>
+    <p>打开工作台的“通讯录”，按姓名、工号或岗位搜索。真人使用圆形头像，可直接私聊。数字员工带 AI 标记，个人智能体标有“仅自己”。真人私聊不会转发给 Agent。</p>
+    <p>管理员打开<a href="/admin#directory">组织通讯录</a>，为已审批的专用实例填写工号、名称、部门和岗位，再发布为数字员工。当前候选范围取决于管理员账号归属和审批状态，请核对是否为组织专用实例。撤回后其他用户无法再发起任务，已有历史仍归各自用户。</p>
+    <p>数字员工接收到的 <code>metadata.sender</code> 由网关根据登录身份填写。接入程序应按实例、用户和会话分别保存业务上下文，避免不同员工的文件或对话互相影响。</p>
+</section>
+
 <section id="quickstart">
     <h2>快速开始</h2>
+    <p>自研服务可先看<a href="#agent-access">原生直连</a>。以下步骤用于 AgentClient 托管终端程序。</p>
     <h3>1. 管理员：准备品牌与终端接入</h3>
     <ol>
         <li>登录 <code>/admin</code> → 品牌管理 → <strong>新建品牌</strong>（名称、logo、连接方式与启动命令）</li>
-        <li>设备密钥 → <strong>生成配对码</strong>，发给要接入的机器</li>
+        <li>接入凭证 → 设备凭证 → <strong>生成配对码</strong>，发给要接入的机器</li>
     </ol>
     <h3>2. 终端：安装 AgentClient 并配对</h3>
     <ol>
         <li>目标机器解压对应平台的 AgentClient 离线包（或直接 clone 仓库运行）</li>
         <li>浏览器打开本机 <code>http://127.0.0.1:9321</code>，填网关地址 + 配对码 → 接入</li>
-        <li>管理员在后台「待接入」里<strong>批准</strong></li>
+        <li>已启用自动接入的账号可直接连接。其他账号收到申请编号后即可关闭客户端。管理员在后台「待接入」里<strong>批准</strong>，终端下次启动会自动查询结果。旧版在线配对需保持连接</li>
     </ol>
     <pre><code># 源码方式启动（Node ≥ 24）
 node src/client.ts --config ~/.agent-manage/connector.json</code></pre>
     <h3>3. 分配 Agent 实例，开始对话</h3>
     <ol>
-        <li>后台 Agent 管理 → <strong>注册 Agent</strong>（选在线 Connector + 品牌）；或终端在本机页「添加 Agent」</li>
+        <li>后台 智能体管理 → <strong>注册 Agent</strong>（选在线 Connector + 品牌）；或终端在本机页「添加 Agent」</li>
         <li>打开 <code>/</code>，左侧选 Agent，发消息即开聊</li>
     </ol>
 </section>
 
 <section id="chat-overview">
-    <h2>聊天页 · 界面总览</h2>
+    <h2>工作台 · 界面总览</h2>
     <p>左侧三栏：<strong>消息</strong>（按聊天对象聚合的会话列表）、<strong>Agent</strong>（联系人卡片）、<strong>群组</strong>；右侧为对话区与输入区；顶部为当前对象的状态栏。</p>
     <figure class="shot" data-file="docs-02-chat.png">
         <img src="/static/docs-02-chat.png" alt="聊天主界面" onerror="this.closest('.shot').classList.add('missing')">
@@ -284,7 +318,7 @@ node src/client.ts --config ~/.agent-manage/connector.json</code></pre>
 
 <section id="admin-overview">
     <h2>管理后台 · 总览</h2>
-    <p><code>/admin</code> 需管理员账号。包含：概览（在线 Agent / 忙碌 / 会话数）、用户管理、Agent 管理、品牌管理（含产品分发）、设备密钥与配对码。普通用户仅有只读品牌目录与自己的密钥管理。</p>
+    <p>普通账号可在 <code>/admin</code> 管理自己的智能体、接入凭证和配对码，并查阅品牌目录。管理员还可维护用户、品牌和产品，审批设备及实例，管理组织通讯录。</p>
     <figure class="shot" data-file="docs-05-admin.png">
         <img src="/static/docs-05-admin.png" alt="管理后台" onerror="this.closest('.shot').classList.add('missing')">
         <figcaption>图 5 · 管理后台概览</figcaption>
@@ -292,7 +326,7 @@ node src/client.ts --config ~/.agent-manage/connector.json</code></pre>
 </section>
 
 <section id="admin-agent">
-    <h2>Agent 管理</h2>
+    <h2>智能体管理</h2>
     <ul>
         <li><strong>待接入</strong>：新 Connector 配对请求的审批（批准后终端拿到正式凭证）</li>
         <li><strong>注册 Agent</strong>：给在线 Connector 分配品牌实例（终端本机页也可自助添加）</li>
@@ -305,14 +339,14 @@ node src/client.ts --config ~/.agent-manage/connector.json</code></pre>
     <ul>
         <li>品牌 = 产品身份：名称、描述、能力标签、logo、<strong>连接方式</strong></li>
         <li>连接方式五选一：<code>stdio</code> 命令启动 / <code>http</code> / <code>ws</code> 服务地址 / <code>web</code> 产品网页（点「打开」开网址）/ <code>app</code> 独立应用（本机路径）</li>
-        <li>品牌的启动命令写给「默认机器」，各终端可用<strong>本机覆盖</strong>指向自己的路径（见产品中心）</li>
+        <li>品牌的启动命令写给「默认机器」，各终端可用<strong>本机覆盖</strong>指向自己的路径（见智能体中心）</li>
         <li>不建任何品牌 = 开放模式（Agent 自由注册）；建了第一个品牌即进入<strong>治理模式</strong>（注册必须挂品牌）</li>
     </ul>
 </section>
 
 <section id="admin-product">
     <h2>产品分发（安装包仓库）</h2>
-    <p>品牌管理页下半区。把 Agent 产品打成 <code>tar.gz</code>（内含 <code>manifest.json</code>）上传，终端即可在产品中心一键安装。</p>
+    <p>品牌管理页下半区。把 Agent 产品打成 <code>tar.gz</code>（内含 <code>manifest.json</code>）上传，终端即可在智能体中心一键安装。</p>
     <h3>manifest.json 格式</h3>
 <pre><code>{
   "format": 1,
@@ -335,16 +369,18 @@ node src/client.ts --config ~/.agent-manage/connector.json</code></pre>
 </section>
 
 <section id="admin-key">
-    <h2>设备密钥与配对码</h2>
+    <h2>接入凭证与配对码</h2>
     <ul>
-        <li><strong>配对码</strong>（推荐）：一次性、默认 24h 有效；谁生成的码，终端注册的 Agent 就归谁</li>
-        <li><strong>设备密钥</strong>（<code>amk_</code>）：长期凭证，可吊销（吊销立即踢线）</li>
-        <li>终端在配对页填「网关地址 + 配对码」→ 管理员批准 → 凭证自动写入终端 <code>~/.agent-manage/connector.json</code></li>
+        <li><strong>配对码</strong>（推荐）：一次性、默认 24h 有效；终端归生成配对码时指定的账号，支持管理员代建</li>
+        <li><strong>智能体凭证</strong>绑定一个原生直连实例。轮换时先验证新凭证，再吊销旧凭证。吊销会断开对应连接。</li>
+        <li><strong>设备凭证</strong>在 AgentClient 配对完成后由客户端保存，绑定一个连接器，可托管多个实例。</li>
+        <li><strong>通用密钥（兼容）</strong>保留给旧版接入，在“设备凭证”页的兼容入口管理。只有智能体凭证支持实例身份自动识别和原生自主通信。</li>
+        <li>异步申请需要同时升级网关和 AgentClient。提交后一次性码即被消耗。请保留本机 <code>~/.agent-manage/connector.json.pending</code>，以同一系统账号启动，获批后自动生成 <code>connector.json</code>。若被拒绝、撤回或过期，请使用新码</li>
     </ul>
 </section>
 
 <section id="client-intro">
-    <h2>终端 AgentClient · 本机管理页</h2>
+    <h2>客户端 · 本机管理页</h2>
     <p>每台机器跑一个 AgentClient，本机浏览器打开 <code>http://127.0.0.1:9321</code>（仅本机可访问，无需登录）：</p>
     <ul>
         <li><strong>连接状态</strong>：网关地址、Connector 名、凭证路径</li>
@@ -357,26 +393,26 @@ node src/client.ts --config ~/.agent-manage/connector.json</code></pre>
 </section>
 
 <section id="client-product">
-    <h2>产品中心（终端一键安装）</h2>
-    <p>本机管理页的产品中心是一张<strong>统一目录</strong>：一行一个品牌，串起「安装 → 接入网关 / 本地起 → 升级」全流程。</p>
+    <h2>智能体中心（终端一键安装）</h2>
+    <p>本机管理页的智能体中心是一张<strong>统一目录</strong>：一行一个品牌，串起「安装 → 接入网关 / 在本机启动 → 升级」全流程。</p>
     <table>
         <tr><th>操作</th><th>说明</th></tr>
         <tr><td><strong>安装 / 升级到 vX</strong></td><td>从网关下载产品包（自动 SHA-256 校验），装进本机 <code>~/.agent-manage/products/&lt;品牌&gt;/&lt;版本&gt;/</code>；同品牌已接入的实例自动切到新版本目录并重启</td></tr>
         <tr><td><strong>纳管安装</strong></td><td>产品当前从外部目录运行时出现：装进产品目录并自动把实例切过来（旧目录保留可回退）</td></tr>
-        <tr><td><strong>接入网关</strong></td><td>为装好的产品创建 Agent 实例（进聊天页可对话）</td></tr>
-        <tr><td><strong>本地起 / 停止本地</strong></td><td>不接网关直接在本机运行（日志：<code>products/&lt;品牌&gt;/local-run.log</code>）；与网关实例双开会有端口 / 数据锁风险，会先提示</td></tr>
+        <tr><td><strong>接入网关</strong></td><td>为装好的产品创建 Agent 实例（进工作台可对话）</td></tr>
+        <tr><td><strong>在本机启动 / 停止本地</strong></td><td>不接网关直接在本机运行（日志：<code>products/&lt;品牌&gt;/local-run.log</code>）；与网关实例双开会有端口 / 数据锁风险，会先提示</td></tr>
         <tr><td><strong>原地更新此路径</strong></td><td>对「外部安装」直接更新其所在目录：停实例 → 备份(.bak) → 换文件 → 重启；Git 仓库内 / 系统目录会被拒绝</td></tr>
         <tr><td><strong>卸载</strong></td><td>删除本机安装目录（已接入的实例需先移除）</td></tr>
         <tr><td><strong>离线安装…</strong></td><td>从 U 盘等本地文件装 tar.gz 包（与远程同格式）</td></tr>
     </table>
     <h3>安装目录与外部安装</h3>
     <ul>
-        <li>安装根目录默认 <code>~/.agent-manage/products</code>，可在产品中心顶部改为数据盘等位置（内部保持 <code>&lt;品牌&gt;/&lt;版本&gt;/</code> 结构以支持升级回滚）</li>
+        <li>安装根目录默认 <code>~/.agent-manage/products</code>，可在智能体中心顶部改为数据盘等位置（内部保持 <code>&lt;品牌&gt;/&lt;版本&gt;/</code> 结构以支持升级回滚）</li>
         <li>不在产品目录里装的（如直接从仓库跑的）会显示<strong>「外部安装 · 运行 vX」</strong>及探测到的路径——版本来自 Agent 运行时自报，路径来自启动命令；实例停了仍可见、可远程更新</li>
     </ul>
     <figure class="shot" data-file="docs-08-products.png">
-        <img src="/static/docs-08-products.png" alt="产品中心" onerror="this.closest('.shot').classList.add('missing')">
-        <figcaption>图 8 · 产品中心：统一目录与一条龙操作</figcaption>
+        <img src="/static/docs-08-products.png" alt="智能体中心" onerror="this.closest('.shot').classList.add('missing')">
+        <figcaption>图 8 · 智能体中心：统一目录与一条龙操作</figcaption>
     </figure>
 </section>
 
@@ -402,7 +438,7 @@ node src/client.ts --config ~/.agent-manage/connector.json</code></pre>
     <h3>升级产品后旧版本还在吗？</h3>
     <p>纳管安装保留最近两个历史版本目录（<code>current</code> 指针切换）；外部原地更新会把原目录备份为 <code>&lt;目录&gt;.bak-&lt;时间戳&gt;</code>，出问题改回原名即回滚。</p>
     <h3>同一个产品能在两台机器上各跑一个实例吗？</h3>
-    <p>可以，这正是「品牌 → 多机多实例」的设计；但<strong>同一台机器</strong>上「网关实例 + 本地起」同时跑一个产品可能端口 / 数据库锁冲突，界面会提示确认。</p>
+    <p>可以，这正是「品牌 → 多机多实例」的设计；但<strong>同一台机器</strong>上「网关实例 + 在本机启动」同时跑一个产品可能端口 / 数据库锁冲突，界面会提示确认。</p>
     <h3>权限确认想完全不弹？</h3>
     <p>把品牌启动命令中的 <code>--permission-mode default</code> 改为 <code>bypassPermissions</code>（如 Claude 系 Agent），重启实例生效。</p>
 </section>

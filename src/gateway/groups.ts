@@ -17,10 +17,29 @@ export function groupInfoOf(
   };
 }
 
-// 校验 agent 归属：admin 可用他人 agent，普通用户仅自己的
-export async function requireOwnedAgent(db: Db, user: UserConn, agentID: string): Promise<boolean> {
+// Personal groups and aliases never grant access to another employee's device.
+export async function requireOwnedAgent(db: Db, user: UserConn, agentID: string, approved = false): Promise<boolean> {
+  if (typeof agentID !== "string" || !agentID) return false;
   const row = await db.getAgentRow(agentID);
-  return !!row && (user.isAdmin || row.owner_id === user.userID);
+  return !!row && row.id === agentID && row.owner_id === user.userID && (!approved || row.approval_status === "approved");
+}
+
+// Never let a stale online registry entry authorize a group delivery. Check the
+// current route against the database, including the scoped key's generation.
+export async function activeGroupTargets(hub: Hub, db: Db, ownerID: string, groupID: string, ids: string[], invoker?: string) {
+  const rows = await db.groupRoutes(ownerID, groupID, ids);
+  const active = new Set<string>();
+  await Promise.all(rows.map(async row => {
+    if (row.id === invoker && !row.can_invoke) return;
+    const local = hub.getAgent(row.id);
+    const remote = local ? undefined : await hub.bus?.getAgent(row.id).catch(() => undefined);
+    if (local ? local.ws.readyState !== 1 || local.ownerID !== ownerID || local.approval !== "approved"
+        : !remote || remote.owner_id !== ownerID || remote.approval_status !== "approved") return;
+    if ((local?.peerIdentity ?? remote?.peer_identity ?? null) !== row.agent_identity) return;
+    const status = local?.status ?? remote?.status ?? "";
+    if ([proto.AGENT_STATUS_ONLINE, proto.AGENT_STATUS_BUSY, proto.AGENT_STATUS_IDLE].includes(status)) active.add(row.id);
+  }));
+  return active;
 }
 
 // 备注名仅属主可设（昵称按 owner 私有，只影响自己的显示）
@@ -43,7 +62,8 @@ export async function handleAgentSetNickname(hub: Hub, user: UserConn, msg: prot
   } satisfies proto.AgentSetNicknameResult));
 }
 
-export async function handleGroupCreate(hub: Hub, user: UserConn, msg: proto.Message, db: Db): Promise<void> {  const params = proto.decodeParams<proto.GroupCreateParams>(msg);
+export async function handleGroupCreate(hub: Hub, user: UserConn, msg: proto.Message, db: Db): Promise<void> {
+  const params = proto.decodeParams<proto.GroupCreateParams>(msg);
   const agentIDs = [...new Set(params.agent_ids ?? [])];
   if (!params.name?.trim()) {
     sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "name required");
@@ -54,7 +74,7 @@ export async function handleGroupCreate(hub: Hub, user: UserConn, msg: proto.Mes
     return;
   }
   for (const id of agentIDs) {
-    if (!(await requireOwnedAgent(db, user, id))) {
+    if (!(await requireOwnedAgent(db, user, id, true))) {
       sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, `agent not available: ${id}`);
       return;
     }
@@ -102,7 +122,7 @@ export async function handleGroupAdd(hub: Hub, user: UserConn, msg: proto.Messag
     sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "group not found");
     return;
   }
-  if (!(await requireOwnedAgent(db, user, params.agent_id))) {
+  if (!(await requireOwnedAgent(db, user, params.agent_id, true))) {
     sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "agent not available");
     return;
   }
@@ -152,7 +172,7 @@ export async function handleGroupSetManager(hub: Hub, user: UserConn, msg: proto
   }
   if (params.manager_agent_id) {
     const members = await db.listGroupMembers(g.id);
-    if (!members.includes(params.manager_agent_id)) {
+    if (!members.includes(params.manager_agent_id) || !await requireOwnedAgent(db, user, params.manager_agent_id, true)) {
       sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "manager_agent_id must be a group member");
       return;
     }
@@ -177,7 +197,7 @@ export async function handleGroupSetDelegates(hub: Hub, user: UserConn, msg: pro
   }
   const members = await db.listGroupMembers(g.id);
   for (const id of ids) {
-    if (!members.includes(id)) {
+    if (!members.includes(id) || !await requireOwnedAgent(db, user, id, true)) {
       sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, `delegate must be a group member: ${id}`);
       return;
     }

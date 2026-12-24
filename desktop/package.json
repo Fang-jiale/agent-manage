@@ -1,6 +1,6 @@
 {
   "name": "ywmatrix-desktop",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "description": "YwMatrix desktop client",
   "author": "YwMatrix",
   "private": true,
@@ -11,5 +11,13 @@
   "devDependencies": {
     "electron": "44.4.3",
     "electron-builder": "26.15.3"
+  },
+  "runtimeSecurity": {
+    "advisory": "CVE-2026-111497",
+    "electron": {
+      "status": "upstream-patch-pending",
+      "approvedVersion": null,
+      "note": "Do not publish desktop installers as fully patched until a stable Electron release with Node 24.22.1 or equivalent backport is verified."
+    }
   }
 }

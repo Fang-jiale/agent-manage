@@ -1,129 +1,80 @@
 #!/usr/bin/env python3
+"""AgentClient stdio demo. Use python3 /absolute/path/to/stdio-agent.py.
+Each task echoes the input, then demonstrates a confirmation. No commands run.
+Keep stdout for JSONL frames only. Send diagnostic logs to stderr.
 """
-Stdio Agent 示例
-
-AgentClient 通过 stdin 发送 JSON-RPC 请求/通知，本脚本通过 stdout 返回
-JSON-RPC 响应与 stream.chunk 通知（每行一条 JSON）。
-适合把已有命令行 Agent 接入 AgentClient 的 StdioAdapter。
-
-运行方式：
-    node src/client.ts -adapter stdio -local-agent "python3 /path/to/stdio-agent.py"
-"""
-
-import sys
 import json
-import time
+import sys
+from uuid import uuid4
 
 
-def emit(msg: dict):
-    print(json.dumps(msg, ensure_ascii=False), flush=True)
+def emit(**fields):
+    print(json.dumps(dict(jsonrpc='2.0', **fields), ensure_ascii=False), flush=True)
 
 
-def respond(req_id, result):
-    emit({"jsonrpc": "2.0", "id": req_id, "result": result})
-
-
-def send_chunk(chunk: dict):
-    emit({"jsonrpc": "2.0", "method": "stream.chunk", "params": chunk})
-
-
-def text(s: str):
-    return [{"type": "text", "text": s}]
-
-
-def handle_initialize(req: dict):
-    respond(req.get("id"), {
-        "protocolVersion": "1.0.0",
-        "capabilities": {"chat": {}, "streaming": {}, "confirmations": {}},
-        "serverInfo": {"name": "stdio-agent-example", "version": "1.0.0"},
-    })
-
-
-def send_register():
-    emit({
-        "jsonrpc": "2.0",
-        "method": "lifecycle.register",
-        "params": {
-            "agent_id": "stdio-example",
-            "capabilities": [
-                {"type": "chat", "name": "general", "description": "通用对话能力"},
-            ],
-        },
-    })
-
-
-def handle_chat(params: dict):
-    session_id = params.get("session_id", "")
-    task_id = params.get("task_id", "")
-    content = params.get("content", "")
-
-    reply = f"收到指令：{content}"
-    for i, ch in enumerate(reply):
-        send_chunk({
-            "task_id": task_id,
-            "session_id": session_id,
-            "type": "text",
-            "content": text(ch),
-            "percentage": (i + 1) / len(reply) * 100,
-            "done": False,
-        })
-        time.sleep(0.02)
-
-    # 模拟需要确认
-    send_chunk({
-        "task_id": task_id,
-        "session_id": session_id,
-        "type": "confirm_required",
-        "confirm_id": f"c-{task_id}",
-        "content": text(f"确认执行 '{content}' 吗？"),
-    })
-
-
-def handle_respond(params: dict):
-    session_id = params.get("session_id", "")
-    task_id = params.get("task_id", "")
-    response = params.get("response", "")
-
-    send_chunk({
-        "task_id": task_id,
-        "session_id": session_id,
-        "type": "text",
-        "content": text(f"已收到确认：{response}"),
-    })
-    send_chunk({
-        "task_id": task_id,
-        "session_id": session_id,
-        "type": "text",
-        "content": text("继续执行..."),
-        "done": True,
-    })
+def chunk(ids, kind, text, **kwargs):
+    emit(method='stream.chunk', params=dict(ids, type=kind, content=[{'type': 'text', 'text': text}], **kwargs))
 
 
 def main():
-    registered = False
+    agent_id = 'stdio-example'
+    ready = False
+    waiting = {}
     for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
         try:
             msg = json.loads(line)
-        except json.JSONDecodeError:
+        except ValueError:
             continue
+        if not isinstance(msg, dict) or msg.get('jsonrpc') != '2.0':
+            continue
+        method, p, rid = msg.get('method'), msg.get('params') or {}, msg.get('id')
+        if not isinstance(p, dict):
+            continue
+        tid = p.get('task_id')
+        if method == 'lifecycle.initialize':
+            agent_id = (p.get('agentInfo') or {}).get('agent_id') or agent_id
+            emit(id=rid, result={'protocolVersion': '1.0.0',
+                                 'capabilities': {'chat': {}, 'streaming': {}, 'confirmations': {}},
+                                 'serverInfo': {'name': 'stdio-agent-example', 'version': '1.0.0'}})
+        elif method == 'lifecycle.initialized':
+            ready = True
+            emit(method='lifecycle.register', params={'agent_id': agent_id, 'capabilities': [
+                {'type': 'chat', 'name': 'stdio-demo', 'description': '示例对话与确认'}]})
+        elif not ready or not isinstance(tid, str) or not tid:
+            if rid:
+                emit(id=rid, error={'code': -32602, 'message': '请先初始化并提供任务 ID'})
+        elif method == 'task.create':
+            if tid in waiting or p.get('type') != 'chat' or not isinstance(p.get('content'), str):
+                emit(id=rid, error={'code': -32602, 'message': '任务重复或格式无效'})
+                continue
+            ids = {k: p[k] for k in ('task_id', 'session_id', 'context_id') if k in p}
+            cid = str(uuid4())
+            waiting[tid] = (ids, cid)
+            emit(id=rid, result={'task_id': tid, 'status': 'accepted'})
+            chunk(ids, 'text', '收到：' + p['content'], done=False)
+            chunk(ids, 'confirm_required', '是否显示示例值班安排？', confirm_id=cid, done=False)
+        elif method == 'task.respond':
+            ids, cid = waiting.get(tid, ({}, None))
+            response = p.get('response')
+            decision = response.get('decision') if isinstance(response, dict) else None
+            if not cid or p.get('confirm_id') != cid or p.get('session_id') != ids.get('session_id'):
+                emit(id=rid, error={'code': -32000, 'message': '确认已失效'})
+                continue
+            if decision not in ('allow', 'deny', 'cancel'):
+                emit(id=rid, error={'code': -32602, 'message': '未知的确认选项'})
+                continue
+            del waiting[tid]
+            emit(id=rid, result={'task_id': tid, 'status': 'accepted', 'confirm_id': cid, 'decision': decision})
+            answer = {'allow': '示例排班：日班 A 组', 'deny': '已拒绝', 'cancel': '已取消'}
+            chunk(ids, 'text', answer[decision], done=True)
+        elif method == 'task.cancel':
+            if tid in waiting:
+                ids, cid = waiting.pop(tid)
+                chunk(ids, 'confirm_cancelled', '确认已撤回', confirm_id=cid, reason='task_cancelled', done=False)
+                chunk(ids, 'text', '已取消', done=True, reason='task_cancelled')
+        elif rid:
+            emit(id=rid, error={'code': -32601, 'message': '未知方法'})
 
-        method = msg.get("method", "")
-        params = msg.get("params") or {}
 
-        if method == "lifecycle.initialize":
-            handle_initialize(msg)
-        elif method == "lifecycle.initialized":
-            if not registered:
-                registered = True
-                send_register()
-        elif method == "task.create":
-            handle_chat(params)
-        elif method == "task.respond":
-            handle_respond(params)
-
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

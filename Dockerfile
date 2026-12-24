@@ -1,5 +1,5 @@
 # YwMatrix 网关镜像：Node 24 原生运行 TypeScript，无需构建步骤
-FROM node:24-slim
+FROM node:24.22.1-slim
 
 WORKDIR /app
 

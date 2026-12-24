@@ -15,7 +15,9 @@ import { WSAdapter } from "./adapters/ws.ts";
 import { extractTarGz } from "./tar.ts";
 import type { LocalAgentAdapter, LocalAgentEvent } from "./adapters/types.ts";
 import { normalizeGateway, gatewayBase } from "./client/gateway-url.ts";
+import { pairDevice, readPendingPairing, writePrivateFile, type PairingProgress, type PendingPairing } from "./client/async-pairing.ts";
 import { ActivityStore } from "./client/activity.ts";
+import { ProductMaintenance, type ProductMaintenanceLease } from "./client/product-maintenance.ts";
 import { productCompatible, type ProductTarget } from "./product-platform.ts";
 
 // 本机覆盖：字符串 = stdio 启动命令（旧格式）；对象 = {conn_type, target}
@@ -29,7 +31,8 @@ interface ClientConfig {
   adapterType: string;
   token: string;
   deviceKey: string;
-  pairCode: string; // 非空即配对模式：凭码换设备密钥并写入配置文件
+  authFrameOnly?: boolean;
+  pairCode: string; // 非空即配对模式：凭码获取设备凭证并写入配置文件
   configPath: string; // connector 配置文件（零配置启动）
   uiAddr: string; // 本地管理页监听地址，"off" 关闭
   overrides: Record<string, LaunchOverride>; // 本机覆盖：agent_id → 连接方式/目标
@@ -43,6 +46,7 @@ interface ConnectorFileConfig {
   gateway?: string;
   connector_id?: string;
   key?: string;
+  auth_frame_only?: boolean;
   overrides?: Record<string, LaunchOverride>;
   products_dir?: string;
 }
@@ -70,6 +74,9 @@ function loadClientConfig(args = process.argv.slice(2)): ClientConfig {
     console.error("-token 与 -key 只能二选一");
     process.exit(1);
   }
+  if (values["pair"] && (values["token"] || values["key"] || values["agent-id"])) {
+    throw new Error("配对模式不能与 -token、-key 或 -agent-id 同时使用。");
+  }
 
   // 零配置启动：无显式凭证时读 connector 配置文件
   let fileCfg: ConnectorFileConfig = {};
@@ -91,7 +98,7 @@ function loadClientConfig(args = process.argv.slice(2)): ClientConfig {
     // 单 agent 模式（-agent-id）仍需显式凭证；否则进入未配置态：
     // 本地管理页先起来，在页面上完成配对接入
     if (values["agent-id"] !== "") {
-      console.error("缺少认证：-key <设备密钥>（管理后台创建，推荐）或 -token <用户 JWT>（node src/login.ts 获取）");
+      console.error("旧版单实例模式需要 -key <通用密钥> 或 -token <用户 JWT>。托管设备可使用配对码接入。");
       process.exit(1);
     }
     logger.info("未找到接入配置，将在本地管理页完成配对", { config: values["config"] });
@@ -108,6 +115,7 @@ function loadClientConfig(args = process.argv.slice(2)): ClientConfig {
     adapterType: values["adapter"],
     token: values["token"],
     deviceKey,
+    authFrameOnly: fileCfg.auth_frame_only === true,
     pairCode,
     configPath: values["config"],
     uiAddr: values["ui-addr"],
@@ -124,11 +132,11 @@ async function saveConfig(cfg: ClientConfig): Promise<void> {
     gateway: cfg.gateway,
     connector_id: cfg.connectorID,
     key: cfg.deviceKey,
+    ...(cfg.authFrameOnly ? { auth_frame_only: true } : {}),
     overrides: cfg.overrides,
     ...(cfg.productsDir ? { products_dir: cfg.productsDir } : {}),
   };
-  await fsp.mkdir(path.dirname(cfg.configPath), { recursive: true });
-  await fsp.writeFile(cfg.configPath, JSON.stringify(fileCfg, null, 2) + "\n", { mode: 0o600 });
+  await writePrivateFile(cfg.configPath, JSON.stringify(fileCfg, null, 2) + "\n");
 }
 
 function goOS(): string {
@@ -644,11 +652,16 @@ interface HostState {
 }
 
 interface LocalUIState {
-  pairing: { status: "idle" | "connecting" | "pending" | "failed" | "done"; error?: string };
+  pairing: PairingProgress;
   activities?: ActivityStore;
   catalogWarning?: string;
-  operation?: { id: string; response: http.ServerResponse };
+  operation?: { id: string; response: http.ServerResponse; lease: ProductMaintenanceLease; resultStage?: string };
+  maintenance: ProductMaintenance;
+  stopping?: boolean;
+  pausedAgents: Set<string>;
+  standaloneTasks?: TaskRegistry;
   cancelPair?: () => void;
+  retryPair?: () => void;
   restartRequested?: boolean;
   disconnect?: () => void;
   connected: boolean;
@@ -664,8 +677,24 @@ interface LocalUIState {
   pairAndConnect?: (gateway: string, code: string, connectorID?: string) => Promise<void>;
 }
 
+// Activity persistence is helpful evidence, never a prerequisite for releasing
+// maintenance ownership or keeping the gateway connection alive.
+function startActivity(ui: LocalUIState, title: string): string | undefined {
+  try { return ui.activities?.start(title); }
+  catch (error) { logger.warn("activity record could not be saved", { error: String(error) }); return; }
+}
+function updateActivity(ui: LocalUIState, id: string, stage: string,
+  status: "running" | "done" | "failed" = "running", error?: string): void {
+  try { ui.activities?.update(id, stage, status, error); }
+  catch (failure) { logger.warn("activity record could not be saved", { error: String(failure) }); }
+}
+
+function activeTaskCount(ui: LocalUIState): number {
+  return [...(ui.hosted?.values() ?? [])].reduce((n, h) => n + h.tasks.size(), 0) + (ui.standaloneTasks?.size() ?? 0);
+}
+
 function newLocalUIState(): LocalUIState {
-  return {
+  const ui: LocalUIState = {
     pairing: { status: "idle" },
     connected: false,
     lastSync: [],
@@ -675,7 +704,10 @@ function newLocalUIState(): LocalUIState {
     rpc: () => Promise.reject(new Error("connector 未运行")),
     applyOverride: () => Promise.reject(new Error("connector 未运行")),
     dropOverride: () => Promise.reject(new Error("connector 未运行")),
+    maintenance: new ProductMaintenance(() => activeTaskCount(ui)),
+    pausedAgents: new Set(),
   };
+  return ui;
 }
 
 // 返回 true 表示被新实例顶替（4002），调用方应直接退出进程
@@ -767,7 +799,15 @@ async function mainConnector(cfg: ClientConfig, connectorID: string, ui: LocalUI
     logger.warn("agent host failed, retry scheduled", { agent_id: a.agent_id, error: reason, retry_in_ms: delay, attempt });
   }
 
+  const agentEnsures = new Map<string, Promise<void>>();
   async function ensureAgent(a: proto.ConnectorSyncAgent): Promise<void> {
+    const previous = agentEnsures.get(a.agent_id) ?? Promise.resolve();
+    const work = previous.catch(() => {}).then(() => ensureAgentNow(a));
+    agentEnsures.set(a.agent_id, work);
+    try { await work; } finally { if (agentEnsures.get(a.agent_id) === work) agentEnsures.delete(a.agent_id); }
+  }
+  async function ensureAgentNow(a: proto.ConnectorSyncAgent): Promise<void> {
+    if (ui.pausedAgents.has(a.agent_id) || ui.stopping) return;
     const { connType, target } = resolveLaunch(cfg, a);
     // web/app 是"产品"型品牌（打开网页/独立应用），不是可托管的服务——不拉进程、不进重试循环
     if (connType === "web" || connType === "app") {
@@ -786,6 +826,8 @@ async function mainConnector(cfg: ClientConfig, connectorID: string, ui: LocalUI
       let adapter: LocalAgentAdapter;
       try {
         adapter = await createAdapter(connType, target, a.agent_id);
+        if (ui.stopping) { adapter.close(); throw new Error("客户端正在停止，智能体启动未完成"); }
+        if (ui.pausedAgents.has(a.agent_id) || !ui.lastSync.some(x => x.agent_id === a.agent_id)) { adapter.close(); return; }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setHostState(a.agent_id, "failed", msg);
@@ -852,6 +894,7 @@ async function mainConnector(cfg: ClientConfig, connectorID: string, ui: LocalUI
     await ensureAgent(a);
   };
   ui.stop = async (agentID: string): Promise<void> => {
+    await agentEnsures.get(agentID)?.catch(() => {});
     await dropAgent(agentID);
   };
 
@@ -873,6 +916,8 @@ async function mainConnector(cfg: ClientConfig, connectorID: string, ui: LocalUI
   let interrupted = false;
   const interrupt = () => {
     interrupted = true;
+    ui.stopping = true;
+    ui.maintenance.stop();
     currentWS?.close(1000);
     for (const timer of retryTimers.values()) clearTimeout(timer);
     retryTimers.clear();
@@ -892,7 +937,7 @@ async function mainConnector(cfg: ClientConfig, connectorID: string, ui: LocalUI
   while (!interrupted) {
     logger.info("connecting to gateway", { url: gatewayURL.toString(), connector_id: connectorID });
 
-    const ws = await dialGateway(cfg.gateway, creds);
+    const ws = await dialGateway(cfg.gateway, creds, cfg.authFrameOnly);
 
     if (interrupted) break;
     if (!ws) {
@@ -944,73 +989,71 @@ async function mainConnector(cfg: ClientConfig, connectorID: string, ui: LocalUI
           applySync(proto.decodeParams<proto.ConnectorSyncParams>(msg));
           break;
         case proto.METHOD_PRODUCT_PUSH: {
-          // 管理端远程推送：本机装过/在跑才动作，否则忽略。纳管安装走升级+实例重指向；
-          // 外部安装走原地更新（探测记忆的路径）
           const p = (msg.params ?? {}) as { brand?: string; version?: string };
           const brand = String(p.brand ?? "");
           const version = String(p.version ?? "");
           if (!brand || !version) break;
+          const activity = startActivity(ui, "管理员推送更新 · " + brand + " " + version);
+          const stage = (text: string) => { if (activity) updateActivity(ui, activity, text); };
+          stage(ui.maintenance.busy ? "已收到推送，等待其他安装操作完成" : "已收到推送，准备下载");
           void (async () => {
-            const installed = listInstalledProducts().some(x => x.brand === brand);
-            const externals = loadExternals();
-            logger.info("product push received", { brand, version, installed });
-            if (installed) {
+            const lease = await ui.maintenance.acquire();
+            try {
+              const installed = listInstalledProducts().some(x => x.brand === brand);
+              const brands = await productUpdateBrands(ui, !installed);
+              const match = brands.find(b => b.name === brand);
+              const ext = match ? loadExternals()[match.id] : undefined;
+              if (!installed && !ext) {
+                if (activity) updateActivity(ui, activity, "本机未安装该产品，未应用更新", "done");
+                return;
+              }
+              stage("下载与校验安装包；现有任务继续执行");
               const { buf, entry } = await fetchRemotePackage(cfg, brand, version);
-              const r = installProduct(buf, brand + "-" + version + ".tar.gz",
-                typeof entry.sha256 === "string" ? entry.sha256 : null,
-                entry.manifest as Record<string, unknown> | undefined);
-              // 实例重指向（与 install-remote 同款）
-              const manifest = entry.manifest as unknown as ProductManifest;
-              const ov = overrideTargetFor(manifest, r.install_dir);
-              if (ov) {
-                try {
-                  const bl = await ui.rpc(proto.METHOD_BRAND_LIST, {});
-                  const brands = bl.error ? [] : ((bl.result as { brands?: proto.BrandInfo[] }).brands || []);
-                  const match = brands.find(b => b.name === manifest.brand || b.name === (manifest.name || manifest.brand));
-                  if (match) {
-                    for (const a of ui.lastSync) {
-                      if (a.brand_id === match.id) await ui.applyOverride(a.agent_id, ov);
-                    }
-                  }
-                } catch { /* 重指向失败不影响安装 */ }
-              }
-              logger.info("product push: managed upgrade done", { brand, version, dir: r.install_dir });
-              return;
-            }
-            // 外部安装：原地更新（记忆路径；没有记忆就记日志等下次探测）
-            const bl = await ui.rpc(proto.METHOD_BRAND_LIST, {}).catch(() => null);
-            const brands = bl && !bl.error ? ((bl.result as { brands?: proto.BrandInfo[] }).brands || []) : [];
-            const match = brands.find(b => b.name === brand);
-            const ext = (match && externals[match.id]) || null;
-            if (!ext) {
-              logger.info("product push ignored: not installed here", { brand });
-              return;
-            }
-            const instanceIDs: string[] = [];
-            if (match) {
-              for (const a of ui.lastSync) {
-                if (a.brand_id === match.id) instanceIDs.push(a.agent_id);
-              }
-            }
-            for (const id of instanceIDs) { if (ui.stop) await ui.stop(id); }
-            if (localRuns.has(brand)) { try { stopLocalRun(brand); } catch { /* 未在跑 */ } }
-            const { buf, entry } = await fetchRemotePackage(cfg, brand, version);
-            const r = updateInPlace(ext.path, buf, typeof entry.sha256 === "string" ? entry.sha256 : null);
-            for (const id of instanceIDs) { if (ui.retry) await ui.retry(id).catch(() => {}); }
-            logger.info("product push: in-place update done", { brand, version, path: ext.path, backup: r.backup });
-          })().catch((e) => logger.error("product push failed", { brand, version, error: String(e) }));
+              await lease.commit(async () => {
+                stage("应用更新，暂不接收新任务");
+                const manifest = entry.manifest as unknown as ProductManifest;
+                const brandInfo = brands.find(b => b.name === manifest.brand || b.name === (manifest.name || manifest.brand));
+                const instanceIDs = ui.lastSync.filter(a => a.brand_id === brandInfo?.id).map(a => a.agent_id);
+                if (installed) {
+                  const r = installProduct(buf, brand + "-" + version + ".tar.gz",
+                    typeof entry.sha256 === "string" ? entry.sha256 : null,
+                    entry.manifest as Record<string, unknown> | undefined);
+                  const ov = overrideTargetFor(manifest, r.install_dir);
+                  if (ov) for (const id of instanceIDs) await ui.applyOverride(id, ov);
+                } else {
+                  await replaceInPlace(ui, brand, instanceIDs, () => updateInPlace(ext!.path, buf,
+                    typeof entry.sha256 === "string" ? entry.sha256 : null));
+                }
+              }, () => stage("安装包已就绪，等待正在执行的任务完成后应用更新"));
+              if (activity) updateActivity(ui, activity, "更新已应用，可在状态页检查智能体运行情况", "done");
+              logger.info("product push applied", { brand, version });
+            } finally { lease.release(); }
+          })().catch((e) => {
+            const error = e instanceof Error ? e.message : String(e);
+            if (activity) updateActivity(ui, activity, "更新未确认完成，请检查错误后重试", "failed", error);
+            logger.error("product push failed", { brand, version, error });
+          });
           break;
         }
         case proto.METHOD_CONNECTOR_RESTART: {
-          // 重启单实例：杀子进程后按原目标重建，agent_id 不变（程序更新场景）
           const p = proto.decodeParams<proto.ConnectorRestartParams>(msg);
-          const target = ui.lastSync.find((x) => x.agent_id === p.agent_id);
-          if (!hosted.has(p.agent_id)) break; // 未托管实例：sync 会按需拉起
+          if (!hosted.has(p.agent_id)) break;
+          const activity = startActivity(ui, "管理员请求重启智能体");
           void (async () => {
-            logger.info("agent restarting", { agent_id: p.agent_id });
-            await dropAgent(p.agent_id);
-            if (target) await ensureAgent(target);
-          })().catch((e) => logger.error("agent restart failed", { agent_id: p.agent_id, error: String(e) }));
+            const lease = await ui.maintenance.acquire();
+            try {
+              await lease.commit(async () => {
+                const target = ui.lastSync.find((x) => x.agent_id === p.agent_id);
+                if (!target) throw new Error("智能体已从托管列表移除");
+                await ui.stop?.(p.agent_id);
+                await ensureAgent(target);
+              }, () => { if (activity) updateActivity(ui, activity, "等待正在执行的任务完成后重启"); });
+              if (activity) updateActivity(ui, activity, "智能体已重启", "done");
+            } finally { lease.release(); }
+          })().catch((e) => {
+            if (activity) updateActivity(ui, activity, "重启未完成", "failed", String(e));
+            logger.error("agent restart failed", { agent_id: p.agent_id, error: String(e) });
+          });
           break;
         }
         case proto.METHOD_AGENT_TASK_RESULT: {
@@ -1022,6 +1065,13 @@ async function mainConnector(cfg: ClientConfig, connectorID: string, ui: LocalUI
         }
         case proto.METHOD_AGENT_CHAT: {
           const p = proto.decodeParams<proto.AgentChatParams>(msg);
+          if (ui.stopping || ui.maintenance.blocksTasks) {
+            const message = ui.stopping ? "客户端正在停止，请稍后重试" : "智能体正在应用更新，请稍后重试";
+            if (msg.id) sendError(ws, msg.id, proto.ERR_INTERNAL_ERROR, message);
+            else sendProgress(ws, p.agent_id ?? "", p.task_id, p.session_id, p.context_id,
+              proto.PROGRESS_KIND_END, { type: proto.CHUNK_TYPE_TEXT, error: message, done: true });
+            break;
+          }
           const h = hosted.get(p.agent_id ?? "");
           if (!h) {
             sendError(ws, msg.id, proto.ERR_AGENT_NOT_FOUND, "agent not hosted by this connector");
@@ -1335,13 +1385,10 @@ function gatewayHttpBase(gateway: string): string {
 // 连网关并完成首帧认证：凭证走第一条 auth 消息而非 URL query——
 // 反代 access log、shell 历史、支持工单都会记录完整 URL，密钥不该出现在那里。
 // 对端是旧网关（不认识首帧、无凭证直接 401/断开）时回退一次 query 凭证，升级窗口期兼容。
-async function dialGateway(gateway: string, creds: { token: string; key: string }): Promise<WebSocket | null> {
+async function dialGateway(gateway: string, creds: { token: string; key: string }, frameOnly = false): Promise<WebSocket | null> {
   const bare = new URL(gateway);
   bare.searchParams.delete("token");
   bare.searchParams.delete("key");
-  const withQuery = new URL(gateway);
-  if (creds.key !== "") withQuery.searchParams.set("key", creds.key);
-  else withQuery.searchParams.set("token", creds.token);
 
   const tryDial = async (url: URL, firstFrame: boolean): Promise<WebSocket | null> => {
     const ws = await new Promise<WebSocket | null>((resolve) => {
@@ -1383,7 +1430,12 @@ async function dialGateway(gateway: string, creds: { token: string; key: string 
     return ws;
   };
 
-  return (await tryDial(bare, true)) ?? (await tryDial(withQuery, false));
+  const authenticated = await tryDial(bare, true);
+  if (authenticated || frameOnly) return authenticated;
+  const withQuery = new URL(gateway);
+  if (creds.key !== "") withQuery.searchParams.set("key", creds.key);
+  else withQuery.searchParams.set("token", creds.token);
+  return tryDial(withQuery, false);
 }
 
 // manifest → 本机 override target（{{install_dir}} 解析）；web/app 返回 null（不托管）
@@ -1751,6 +1803,38 @@ async function buildProductCatalog(cfg: ClientConfig, ui: LocalUIState): Promise
   return rows;
 }
 
+async function commitProductChange<T>(ui: LocalUIState, action: () => Promise<T> | T): Promise<T> {
+  const operation = ui.operation;
+  if (!operation) throw new Error("缺少安装操作锁");
+  return operation.lease.commit(action, () => updateActivity(ui, operation.id, "安装包已就绪，等待正在执行的任务完成后应用更新"));
+}
+
+async function productUpdateBrands(ui: LocalUIState, externalLookup = false): Promise<proto.BrandInfo[]> {
+  if (!externalLookup && ui.lastSync.length === 0) return [];
+  const result = await ui.rpc(proto.METHOD_BRAND_LIST, {});
+  if (result.error) throw new Error(result.error.message);
+  return (result.result as { brands?: proto.BrandInfo[] }).brands || [];
+}
+
+async function replaceInPlace<T>(ui: LocalUIState, brand: string, instanceIDs: string[], replace: () => T): Promise<T> {
+  for (const id of instanceIDs) ui.pausedAgents.add(id);
+  let result: T;
+  let failure: unknown;
+  try {
+    for (const id of instanceIDs) await ui.stop?.(id);
+    if (localRuns.has(brand)) stopLocalRun(brand);
+    result = replace();
+  } catch (error) { failure = error; }
+  finally { for (const id of instanceIDs) ui.pausedAgents.delete(id); }
+  const restartErrors: string[] = [];
+  for (const id of instanceIDs) {
+    try { await ui.retry?.(id); } catch { restartErrors.push(id); }
+  }
+  if (failure) throw failure;
+  if (restartErrors.length) throw new Error("文件已更新，但部分智能体重启失败，请在状态页重试：" + restartErrors.join("、"));
+  return result!;
+}
+
 function startLocalUI(addr: string, cfg: ClientConfig, ui: LocalUIState): http.Server {
   const idx = addr.lastIndexOf(":");
   const host = idx === -1 ? "127.0.0.1" : addr.slice(0, idx) || "127.0.0.1";
@@ -1760,8 +1844,13 @@ function startLocalUI(addr: string, cfg: ClientConfig, ui: LocalUIState): http.S
       sendJSON(res, 500, { error: e instanceof Error ? e.message : String(e) });
     }).finally(() => {
       if (ui.operation?.response === res) {
-        ui.activities?.update(ui.operation.id, res.statusCode < 400 ? "操作完成" : "操作失败，请查看界面提示后重试", res.statusCode < 400 ? "done" : "failed");
-        ui.operation = undefined;
+        const operation = ui.operation;
+        try {
+          updateActivity(ui, operation.id, res.statusCode < 400 ? operation.resultStage || "操作完成" : "操作失败，请查看界面提示后重试", res.statusCode < 400 ? "done" : "failed");
+        } finally {
+          operation.lease.release();
+          ui.operation = undefined;
+        }
       }
     });
   });
@@ -1836,11 +1925,13 @@ async function handleUIRequest(
     }
   }
   if (["POST", "DELETE"].includes(req.method || "") && p.startsWith("/api/products/")) {
-    if (ui.operation) { sendJSON(res, 409, { error: "另一项安装操作正在进行，请在活动记录中查看进度" }); return; }
-    const active = [...(ui.hosted?.values() ?? [])].some(agent => agent.tasks.size() > 0);
+    if (ui.stopping || ui.maintenance.busy) { sendJSON(res, 409, { error: "另一项安装操作正在进行或客户端正在停止，请在活动记录中查看进度" }); return; }
+    const active = activeTaskCount(ui) > 0;
     if (active) { sendJSON(res, 409, { error: "当前有任务正在执行，请等待任务完成后再安装、更新或卸载" }); return; }
-    const id = ui.activities?.start(p.endsWith("/install-remote") ? "下载并安装智能体" : p.endsWith("/instantiate") ? "启用智能体" : p.endsWith("/install") ? "离线安装智能体" : "管理智能体");
-    if (id) ui.operation = { id, response: res };
+    const lease = ui.maintenance.tryAcquire();
+    if (!lease) { sendJSON(res, 409, { error: "另一项安装操作正在进行，请在活动记录中查看进度" }); return; }
+    const id = startActivity(ui, p.endsWith("/install-remote") ? "下载并安装智能体" : p.endsWith("/instantiate") ? "启用智能体" : p.endsWith("/install") ? "离线安装智能体" : "管理智能体") || crypto.randomUUID();
+    ui.operation = { id, response: res, lease };
   }
   if (req.method === "GET" && (p === "/" || p === "/index.html")) {
     const html = await fsp.readFile(uiPagePath(), "utf8");
@@ -1878,31 +1969,34 @@ async function handleUIRequest(
       pairing: ui.pairing,
       platform: { os: goOS(), arch: goArch() },
       hostname: os.hostname(),
-      active_tasks: [...(ui.hosted?.values() ?? [])].reduce((n, agent) => n + agent.tasks.size(), 0),
+      active_tasks: activeTaskCount(ui),
+      operation_active: ui.maintenance.busy,
+      applying_update: ui.maintenance.blocksTasks,
       agents,
     });
     return;
   }
   if (req.method === "GET" && p === "/api/activities") {
-    sendJSON(res, 200, { activities: ui.activities?.list() ?? [] });
+    sendJSON(res, 200, { activities: ui.activities?.list() ?? [], warning: ui.activities?.persistenceError ? "活动记录暂时无法写入磁盘，重启后可能丢失；请检查磁盘空间和目录权限" : undefined });
     return;
   }
   if (req.method === "POST" && p === "/api/pair/cancel") {
-    ui.cancelPair?.();
-    sendJSON(res, 200, { status: "cancelled" });
+    if (!ui.cancelPair) { sendJSON(res, 409, { error: "当前没有可撤回的接入申请" }); return; }
+    ui.cancelPair();
+    sendJSON(res, 202, { status: "cancelling" });
     return;
   }
   if (req.method === "POST" && p === "/api/connection/reset") {
-    if (ui.operation || [...(ui.hosted?.values() ?? [])].some(agent => agent.tasks.size() > 0)) {
+    if (ui.maintenance.busy || activeTaskCount(ui) > 0) {
       sendJSON(res, 409, { error: "请先等待安装或任务完成，再更换组织" }); return;
     }
     if (!ui.disconnect) { sendJSON(res, 409, { error: "当前无需重置；请使用接入表单" }); return; }
     // Preserve the previous connection for recovery without displaying credentials.
     if (existsSync(cfg.configPath)) {
-      await fsp.copyFile(cfg.configPath, cfg.configPath + ".previous");
-      await fsp.chmod(cfg.configPath + ".previous", 0o600);
+      await writePrivateFile(cfg.configPath + ".previous", await fsp.readFile(cfg.configPath, "utf8"));
     }
-    await fsp.writeFile(cfg.configPath, JSON.stringify({ products_dir: cfg.productsDir }), { mode: 0o600 });
+    await writePrivateFile(cfg.configPath, JSON.stringify({ products_dir: cfg.productsDir }));
+    await fsp.rm(cfg.configPath + ".pending", { force: true });
     ui.restartRequested = true;
     sendJSON(res, 200, { status: "restarting" });
     ui.disconnect();
@@ -1923,6 +2017,13 @@ async function handleUIRequest(
     return;
   }
   if (req.method === "POST" && p === "/api/pair") {
+    const body = await readBody(req);
+    if (body.resume === true) {
+      if (!ui.retryPair) { sendJSON(res, 409, { error: "当前没有可查询的接入申请" }); return; }
+      ui.retryPair();
+      sendJSON(res, 202, { status: "checking" });
+      return;
+    }
     if (["connecting", "pending"].includes(ui.pairing.status)) {
       sendJSON(res, 409, { error: "已有接入请求正在处理中" });
       return;
@@ -1931,7 +2032,6 @@ async function handleUIRequest(
       sendJSON(res, 409, { error: `已完成配置；如需重新接入请删除 ${cfg.configPath} 后重启` });
       return;
     }
-    const body = await readBody(req);
     const code = String(body.code ?? "").trim();
     if (!code) {
       sendJSON(res, 400, { error: "code required" });
@@ -1939,15 +2039,7 @@ async function handleUIRequest(
     }
     const gateway = normalizeGateway(String(body.gateway ?? ""));
     ui.pairing = { status: "connecting" };
-    const pairingActivity = ui.activities?.start("连接组织");
-    void ui.pairAndConnect(gateway, code, String(body.connector_id ?? "").trim() || undefined)
-      .then(() => {
-        ui.pairing = { status: "done" };
-        if (pairingActivity) ui.activities?.update(pairingActivity, "接入成功", "done");
-      }).catch((error) => {
-        ui.pairing = { status: "failed", error: error.message || "接入失败" };
-        if (pairingActivity) ui.activities?.update(pairingActivity, "接入失败", "failed", ui.pairing.error);
-      });
+    void ui.pairAndConnect(gateway, code, String(body.connector_id ?? "").trim() || undefined);
     sendJSON(res, 202, { status: "connecting" });
     return;
   }
@@ -2093,30 +2185,12 @@ async function handleUIRequest(
       const { buf, entry } = await fetchRemotePackage(cfg, brand, version);
       // 目标目录与该品牌实例解析出的路径对齐校验（防误伤别的目录）
       const manifest = entry.manifest as unknown as ProductManifest;
-      // 停掉本品牌相关进程：网关实例 + 本地运行
-      const bl = await ui.rpc(proto.METHOD_BRAND_LIST, {}).catch(() => null);
-      const brands = bl && !bl.error ? ((bl.result as { brands?: proto.BrandInfo[] }).brands || []) : [];
+      const brands = await productUpdateBrands(ui);
       const match = brands.find(b => b.name === brand || b.name === (manifest.name || brand));
-      const instanceIDs: string[] = [];
-      if (match) {
-        for (const a of ui.lastSync) {
-          if (a.brand_id !== match.id) continue;
-          instanceIDs.push(a.agent_id);
-          if (ui.stop) await ui.stop(a.agent_id);
-        }
-      }
-      if (localRuns.has(brand)) {
-        try { stopLocalRun(brand); } catch { /* 未在跑 */ }
-      }
-      const r = updateInPlace(dest, buf, typeof entry.sha256 === "string" ? entry.sha256 : null);
-      // 重启实例（同路径新内容；启动失败可人工回滚 backup）
-      const restarted: string[] = [];
-      for (const id of instanceIDs) {
-        if (ui.retry) {
-          try { await ui.retry(id); restarted.push(id); } catch { /* 重试调度已接管 */ }
-        }
-      }
-      sendJSON(res, 200, { brand, version, path: dest, files: r.files, backup: r.backup, restarted });
+      const instanceIDs = ui.lastSync.filter(a => a.brand_id === match?.id).map(a => a.agent_id);
+      const r = await commitProductChange(ui, () => replaceInPlace(ui, brand, instanceIDs,
+        () => updateInPlace(dest, buf, typeof entry.sha256 === "string" ? entry.sha256 : null)));
+      sendJSON(res, 200, { brand, version, path: dest, files: r.files, backup: r.backup, restarted: instanceIDs });
     } catch (e) {
       sendJSON(res, 400, { error: e instanceof Error ? e.message : String(e) });
     }
@@ -2128,34 +2202,32 @@ async function handleUIRequest(
     const brand = mir[1];
     const version = mir[2];
     try {
-      if (ui.operation) ui.activities?.update(ui.operation.id, "下载与校验安装包");
+      if (ui.operation) updateActivity(ui, ui.operation.id, "下载与校验安装包");
       const { buf, entry } = await fetchRemotePackage(cfg, brand, version);
-      if (ui.operation) ui.activities?.update(ui.operation.id, "解包并安装");
-      const installed = installProduct(buf, brand + "-" + version + ".tar.gz",
-        typeof entry.sha256 === "string" ? entry.sha256 : null,
-        entry.manifest as Record<string, unknown> | undefined);
-      // 同品牌已有实例 → override 自动指到新目录（connector sync 后自动重启到新版本）。
-      // 重指向依赖网关 WS，失败不影响安装结果
-      const repointed: string[] = [];
-      if (ui.operation) ui.activities?.update(ui.operation.id, "更新智能体配置");
       const manifest = entry.manifest as unknown as ProductManifest;
-      const ov = overrideTargetFor(manifest, installed.install_dir);
-      if (ov) {
-        try {
-          const bl = await ui.rpc(proto.METHOD_BRAND_LIST, {});
-          const brands = bl.error ? [] : ((bl.result as { brands?: proto.BrandInfo[] }).brands || []);
-          const match = brands.find(b => b.name === manifest.brand || b.name === (manifest.name || manifest.brand));
-          if (match) {
+      const brands = await productUpdateBrands(ui);
+      const match = brands.find(b => b.name === manifest.brand || b.name === (manifest.name || manifest.brand));
+      const repointed: string[] = [];
+      const installed = await commitProductChange(ui, async () => {
+        if (ui.operation) updateActivity(ui, ui.operation.id, "解包并安装");
+        const r = installProduct(buf, brand + "-" + version + ".tar.gz",
+          typeof entry.sha256 === "string" ? entry.sha256 : null,
+          entry.manifest as Record<string, unknown> | undefined);
+        const ov = overrideTargetFor(manifest, r.install_dir);
+        if (ov) {
+          if (ui.operation) updateActivity(ui, ui.operation.id, "更新智能体配置");
+          try {
             for (const a of ui.lastSync) {
-              if (a.brand_id !== match.id) continue;
+              if (a.brand_id !== match?.id) continue;
               await ui.applyOverride(a.agent_id, ov);
               repointed.push(a.agent_id);
             }
+          } catch (error) {
+            throw new Error("文件已安装，但智能体切换未完成，请在状态页重试：" + (error instanceof Error ? error.message : String(error)));
           }
-        } catch (e) {
-          logger.warn("product installed but repoint skipped", { error: e instanceof Error ? e.message : String(e) });
         }
-      }
+        return r;
+      });
       sendJSON(res, 200, { ...installed, manifest, repointed });
     } catch (e) {
       sendJSON(res, 400, { error: e instanceof Error ? e.message : String(e) });
@@ -2171,7 +2243,7 @@ async function handleUIRequest(
     }
     const buf = await readRawBody(req);
     try {
-      const r = installProduct(buf, filename, url.searchParams.get("sha256"));
+      const r = await commitProductChange(ui, () => installProduct(buf, filename, url.searchParams.get("sha256")));
       sendJSON(res, 200, r);
     } catch (e) {
       sendJSON(res, 400, { error: e instanceof Error ? e.message : String(e) });
@@ -2182,7 +2254,7 @@ async function handleUIRequest(
   const mp = /^\/api\/products\/([^/]+)$/.exec(p);
   if (mp && req.method === "DELETE") {
     try {
-      uninstallProduct(decodeURIComponent(mp[1]));
+      await commitProductChange(ui, () => uninstallProduct(decodeURIComponent(mp[1])));
       sendJSON(res, 200, { status: "ok" });
     } catch (e) {
       sendJSON(res, 400, { error: e instanceof Error ? e.message : String(e) });
@@ -2276,63 +2348,43 @@ async function handleUIRequest(
   sendJSON(res, 404, { error: "not found" });
 }
 
-// ---- 配对模式：凭一次性配对码换设备密钥，落盘后进入 connector 模式 ----
-
-async function runPairing(cfg: ClientConfig, ui?: LocalUIState): Promise<void> {
-  const gatewayURL = new URL(cfg.gateway);
-  gatewayURL.searchParams.set("pair", "1");
-  logger.info("pairing with gateway", { url: cfg.gateway, connector_id: cfg.connectorID });
-
-  const ws = new WebSocket(gatewayURL.toString());
-  const key = await new Promise<string>((resolve, reject) => {
-    if (ui) ui.cancelPair = () => { reject(new Error("已取消接入")); ws.close(); };
-    const connectTimer = setTimeout(() => reject(new Error("连接网关超时，请检查组织地址及网络")), 30_000);
-    ws.once("close", () => clearTimeout(connectTimer));
-    ws.once("open", () => {
-      safeSend(ws, proto.newRequest("pair-1", proto.METHOD_CONNECTOR_PAIR, {
-        code: cfg.pairCode,
-        connector_id: cfg.connectorID,
-        platform: { os: goOS(), arch: goArch(), hostname: os.hostname() },
-        version: "1.0.0",
-      } satisfies proto.ConnectorPairParams));
+// Approval activates the pending key. Only a successfully committed file can
+// transition the client to configured mode.
+async function runPairing(cfg: ClientConfig, ui: LocalUIState, pending?: PendingPairing): Promise<void> {
+  const activity = startActivity(ui, "连接组织");
+  const code = cfg.pairCode;
+  cfg.pairCode = "";
+  let lastStage = "";
+  try {
+    await pairDevice({
+      configPath: cfg.configPath, gateway: cfg.gateway, connectorID: cfg.connectorID,
+      platform: { os: goOS(), arch: goArch(), hostname: os.hostname() }, code, pending,
+      onControls(cancel, retry) { ui.cancelPair = cancel; ui.retryPair = retry; },
+      onProgress(state) {
+        ui.pairing = state;
+        const stage = state.cancelling ? "正在撤回申请" : state.status !== "pending" ? "正在连接组织"
+          : state.request_id ? "等待管理员审批，可关闭客户端" : "等待审批，请保持客户端在线";
+        if (stage === lastStage) return;
+        logger.info(stage);
+        if (activity) updateActivity(ui, activity, stage);
+        lastStage = stage;
+      },
+      async saveCredential(key, frameOnly) {
+        await saveConfig({ ...cfg, deviceKey: key, authFrameOnly: frameOnly });
+        cfg.deviceKey = key;
+        cfg.authFrameOnly = frameOnly;
+      },
     });
-    ws.on("message", (data) => {
-      let msg: proto.Message;
-      try {
-        msg = JSON.parse(data.toString()) as proto.Message;
-      } catch {
-        return;
-      }
-      if (msg.method === proto.METHOD_CONNECTOR_CREDENTIAL) {
-        const p = (msg.params ?? {}) as proto.ConnectorCredentialParams;
-        resolve(p.key);
-        return;
-      }
-      if (msg.id === "pair-1") {
-        const err = (msg as { error?: { message?: string } }).error;
-        if (err) {
-          reject(new Error(err.message ?? "pairing failed"));
-          return;
-        }
-        const r = (msg.result ?? {}) as proto.ConnectorPairResult;
-        if (r.status === "pending") {
-          clearTimeout(connectTimer);
-          if (ui) ui.pairing = { status: "pending" };
-          logger.info("配对请求已受理，等待管理员在后台审批...", { connector_id: cfg.connectorID });
-        }
-      }
-    });
-    ws.on("close", (code, reason) => {
-      reject(new Error(`connection closed (${code}): ${reason.toString() || "no reason"}`));
-    });
-    ws.on("error", (e) => reject(e));
-  }).finally(() => { if (ui) ui.cancelPair = undefined; ws.close(); });
-
-  // 凭证到手：写配置文件（0600），之后零参数启动
-  cfg.deviceKey = key;
-  await saveConfig(cfg);
-  logger.info("配对成功，凭证已写入配置文件", { path: cfg.configPath, connector_id: cfg.connectorID });
-  ws.close();
+    ui.pairing = { status: "done" };
+    if (activity) updateActivity(ui, activity, "接入成功", "done");
+    logger.info("配对成功，凭证已写入配置文件");
+  } catch (error) {
+    const message = (error as NodeJS.ErrnoException).code ? "无法保存本机接入信息，请检查配置目录权限后重新启动。"
+      : error instanceof Error ? error.message : "接入失败";
+    ui.pairing = { status: "failed", error: message };
+    if (activity) updateActivity(ui, activity, "接入失败", "failed", message);
+    throw new Error(message);
+  }
 }
 
 export async function runClient(args = process.argv.slice(2)): Promise<void> {
@@ -2344,23 +2396,58 @@ export async function runClient(args = process.argv.slice(2)): Promise<void> {
   const ui = newLocalUIState();
   ui.activities = new ActivityStore(path.join(path.dirname(cfg.configPath), "activity.json"));
   const uiServer = cfg.uiAddr !== "off" ? startLocalUI(cfg.uiAddr, cfg, ui) : undefined;
+  // Private desktop handshake: recheck and close task admission in the same turn.
+  // A state HTTP read alone can race a new gateway task before process shutdown.
+  if (uiServer && process.send) {
+    let preparedStopID: string | undefined;
+    const prepareStop = (message: unknown): void => {
+      const input = message as { type?: string; id?: string } | null;
+      if (input?.type === "client.resume" && input.id === preparedStopID) {
+        ui.stopping = false;
+        ui.maintenance.resume();
+        preparedStopID = undefined;
+        return;
+      }
+      if (input?.type !== "client.prepare-stop" || typeof input.id !== "string") return;
+      const activeTasks = activeTaskCount(ui);
+      const operationActive = ui.maintenance.busy;
+      const prepared = activeTasks === 0 && !operationActive;
+      if (prepared) { ui.stopping = true; ui.maintenance.pause(); preparedStopID = input.id; }
+      if (process.connected) process.send?.({ type: "client.stop-status", id: input.id,
+        prepared, active_tasks: activeTasks, operation_active: operationActive }, () => {});
+    };
+    process.on("message", prepareStop);
+    uiServer.once("close", () => process.removeListener("message", prepareStop));
+  }
 
-  // 配对模式：凭码换密钥并落盘，随后直接进入 connector 模式
-  if (cfg.pairCode !== "") {
-    await runPairing(cfg, ui);
-  } else if (cfg.connectorID === "" && cfg.deviceKey === "" && cfg.token === "" && cfg.agentID === "") {
-    // 未配置：本地页已可访问，等页面配对完成后继续
-    logger.info("未配置接入信息，请在本地管理页完成配对", { config: cfg.configPath });
-    await new Promise<void>((resolve) => {
-      ui.pairAndConnect = async (gateway, code, connectorID) => {
-        if (gateway) cfg.gateway = gateway;
-        cfg.connectorID = connectorID ?? os.hostname();
-        cfg.pairCode = code;
-        await runPairing(cfg, ui); // 失败抛错给页面，可重试
-        resolve();
-      };
-    });
-    ui.pairAndConnect = undefined;
+  // The same approval state machine is used by CLI, desktop and browser.
+  // A failed CLI/recovered attempt can be corrected on the local page.
+  if (!cfg.deviceKey && !cfg.token && !cfg.agentID) {
+    const pending = await readPendingPairing(cfg.configPath);
+    if (pending) {
+      cfg.gateway = pending.gateway;
+      cfg.connectorID = pending.connector_id;
+    }
+    if (pending || cfg.pairCode) {
+      try { await runPairing(cfg, ui, pending); }
+      catch (error) {
+        if (!uiServer) throw error;
+        logger.warn("接入未完成，请在本地页面重试");
+      }
+    }
+    if (!cfg.deviceKey) {
+      if (!uiServer) throw new Error("请使用 -pair 提交配对码或启用本地管理页。");
+      await new Promise<void>(resolve => {
+        ui.pairAndConnect = async (gateway, code, connectorID) => {
+          cfg.gateway = gateway;
+          cfg.connectorID = connectorID || os.hostname();
+          cfg.pairCode = code;
+          try { await runPairing(cfg, ui); resolve(); }
+          catch { /* The local UI retains the error and accepts a fresh attempt. */ }
+        };
+      });
+      ui.pairAndConnect = undefined;
+    }
   }
 
   // connector 模式：只起服务，agent 由页面分配
@@ -2402,6 +2489,7 @@ export async function runClient(args = process.argv.slice(2)): Promise<void> {
   const creds = { token: cfg.token, key: cfg.deviceKey };
 
   const tasks = new TaskRegistry(cfg.taskTimeoutMs);
+  ui.standaloneTasks = tasks;
   let interrupted = false;
   let replaced = false;
   process.on("SIGINT", () => {
@@ -2464,6 +2552,14 @@ export async function runClient(args = process.argv.slice(2)): Promise<void> {
       if (resolveLocalInvoke(msg, pendingInvokes)) return;
       switch (msg.method) {
         case proto.METHOD_AGENT_CHAT:
+          if (ui.stopping || ui.maintenance.blocksTasks) {
+            const p = proto.decodeParams<proto.AgentChatParams>(msg);
+            const message = ui.stopping ? "客户端正在停止，请稍后重试" : "智能体正在应用更新，请稍后重试";
+            if (msg.id) sendError(ws, msg.id, proto.ERR_INTERNAL_ERROR, message);
+            else sendProgress(ws, cfg.agentID, p.task_id, p.session_id, p.context_id,
+              proto.PROGRESS_KIND_END, { type: proto.CHUNK_TYPE_TEXT, error: message, done: true });
+            break;
+          }
           void handleChat(ws, adapter, cfg.agentID, msg, tasks);
           break;
         case proto.METHOD_AGENT_RESPOND:

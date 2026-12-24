@@ -3,7 +3,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import * as proto from "../protocol.ts";
-import type { Db, DbAgent, DbAgentBrand, DbPairingCode } from "../db.ts";
+import type { Db, DbAgent, DbAgentBrand, DbPairingCode, DbDeviceKey } from "../db.ts";
+import { issuePeerKey, PeerError, resolvePeerCredential } from "./peer-access.ts";
 import { logger } from "../util.ts";
 import type { Hub } from "./hub.ts";
 import { sendMsg, sendError } from "./hub.ts";
@@ -11,6 +12,7 @@ import type { AgentConn, UserConn, PendingPair } from "./types.ts";
 import { MAX_GROUP_FANOUT } from "./types.ts";
 import { validProductBrand, validProductVersion, scanProductCatalog } from "./products.ts";
 import { requireAdmin } from "./users.ts";
+import { decidePairing, listPendingPairings, PairingError, releaseLegacyPairing, submitPairing } from "./async-pairing.ts";
 
 export async function handleAgentList(hub: Hub, user: UserConn, msg: proto.Message, db: Db): Promise<void> {
   // admin 可查全量（可按 owner_id 过滤）；普通用户强制限定为本人名下
@@ -18,7 +20,7 @@ export async function handleAgentList(hub: Hub, user: UserConn, msg: proto.Messa
   const params = proto.decodeParams<proto.AdminAgentListParams>(msg);
   const limit = Math.min(Math.max(params.limit ?? 50, 1), 200);
   const offset = Math.max(params.offset ?? 0, 0);
-  const ownerFilter = isAdmin ? (params.owner_id || undefined) : user.userID;
+  const ownerFilter = isAdmin && !user.ownOnly ? (params.owner_id || undefined) : user.userID;
   const { agents, total } = await db.listAgentsPaged({
     ownerID: ownerFilter,
     status: params.status || undefined,
@@ -89,6 +91,15 @@ export async function handleAgentReassign(hub: Hub, user: UserConn, msg: proto.M
     sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "new owner not found");
     return;
   }
+  const current = await db.getAgentRow(params.agent_id);
+  if (current?.agent_identity && current.owner_id !== params.owner_id) {
+    sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "专属密钥绑定的直连实例不能跨账号转移，请在新账号创建独立实例");
+    return;
+  }
+  if (current?.connector_id && current.owner_id !== params.owner_id) {
+    sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "连接器托管的智能体不能跨账号转移，请在目标设备重新接入");
+    return;
+  }
   if (!(await db.reassignAgent(params.agent_id, params.owner_id))) {
     sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "agent not found");
     return;
@@ -100,7 +111,7 @@ export async function handleAgentReassign(hub: Hub, user: UserConn, msg: proto.M
     local.ownerID = params.owner_id;
     hub.refreshAgentRegistry(local, true);
   }
-  hub.broadcastAgentList();
+  hub.notifyDirectoryChanged();
   sendMsg(user.ws, proto.newResponse(msg.id ?? "", { status: "ok" }));
 }
 
@@ -132,10 +143,13 @@ export function hashDeviceKey(plaintext: string): string {
   return crypto.createHash("sha256").update(plaintext).digest("hex");
 }
 
-export function deviceKeyInfoOf(k: { id: string; owner_id: string; name: string; created_at: number; last_used_at: number | null; disabled: number }): proto.DeviceKeyInfo {
+export function deviceKeyInfoOf(k: DbDeviceKey): proto.DeviceKeyInfo {
   return {
     id: k.id,
     owner_id: k.owner_id,
+    agent_id: k.agent_id ?? undefined,
+    ...(k.agent_id ? { brand_id: k.brand_id ?? null, brand_name: k.brand_name ?? null } : {}),
+    connector_id: k.connector_id ?? undefined,
     name: k.name,
     created_at: k.created_at,
     last_used_at: k.last_used_at,
@@ -145,7 +159,8 @@ export function deviceKeyInfoOf(k: { id: string; owner_id: string; name: string;
 
 export async function handleDeviceKeyCreate(hub: Hub, user: UserConn, msg: proto.Message, db: Db): Promise<void> {
   const params = proto.decodeParams<proto.DeviceKeyCreateParams>(msg);
-  if (!params.name || !params.name.trim()) {
+  if (typeof params.name !== "string" || !params.name.trim() || params.name.trim().length > 128 ||
+      (params.brand_id !== undefined && params.agent_id === undefined)) {
     sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "name required");
     return;
   }
@@ -164,6 +179,24 @@ export async function handleDeviceKeyCreate(hub: Hub, user: UserConn, msg: proto
   }
   const { plaintext, hash } = generateDeviceKey();
   const id = crypto.randomUUID();
+  if (params.agent_id !== undefined) {
+    try {
+      const result = await issuePeerKey(db, {
+        id, name: params.name.trim(), key_hash: hash, owner_id: ownerID,
+        agent_id: params.agent_id, brand_id: params.brand_id,
+      }, hub.governanceOn());
+      const current = hub.getAgent(result.agent_id);
+      if (current && current.peerIdentity !== result.identity) current.ws.close(4001, "instance requires dedicated key");
+      sendMsg(user.ws, proto.newResponse(msg.id ?? "", {
+        id, key: plaintext, agent_id: result.agent_id, approval_status: result.approval_status,
+        brand_id: result.brand_id, brand_name: result.brand_name,
+      } satisfies proto.DeviceKeyCreateResult));
+    } catch (err) {
+      if (!(err instanceof PeerError)) throw err;
+      sendError(user.ws, msg.id, err.code, err.message);
+    }
+    return;
+  }
   await db.createDeviceKey({ id, owner_id: ownerID, name: params.name.trim(), key_hash: hash });
   sendMsg(user.ws, proto.newResponse(msg.id ?? "", { id, key: plaintext } satisfies proto.DeviceKeyCreateResult));
 }
@@ -270,88 +303,133 @@ export function pendingConnectorInfoOf(p: PendingPair): proto.PendingConnectorIn
   };
 }
 
+// Legacy approval still goes to one live socket. A database reservation binds
+// that socket to a specific request even if another gateway sees a reconnect.
+const legacyIDs = new WeakMap<PendingPair, string>();
+
 export async function handleConnectorPendingList(hub: Hub, user: UserConn, msg: proto.Message, db: Db): Promise<void> {
   if (!(await requireAdmin(hub, user, msg, db))) return;
-  sendMsg(user.ws, proto.newResponse(msg.id ?? "", {
-    connectors: [...hub.pendingPairs.values()].map(pendingConnectorInfoOf),
-  } satisfies proto.ConnectorPendingListResult));
+  const connectors: proto.PendingConnectorInfo[] = [];
+  for (const row of await listPendingPairings(db)) {
+    if (row.asynchronous) connectors.push(row);
+    else {
+      const p = hub.pendingPairs.get(row.connector_id);
+      if (p && legacyIDs.get(p) === row.request_id && p.conn.ws.readyState === 1) {
+        connectors.push(pendingConnectorInfoOf(p));
+      }
+    }
+  }
+  sendMsg(user.ws, proto.newResponse(msg.id ?? "", { connectors } satisfies proto.ConnectorPendingListResult));
 }
 
-export async function handleConnectorApprove(hub: Hub, user: UserConn, msg: proto.Message, db: Db): Promise<void> {
+async function settlePairing(hub: Hub, user: UserConn, msg: proto.Message, db: Db, approve: boolean): Promise<void> {
   if (!(await requireAdmin(hub, user, msg, db))) return;
   const params = proto.decodeParams<proto.ConnectorApproveParams>(msg);
-  const p = hub.pendingPairs.get(params.connector_id);
-  if (!p) {
-    sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "pending connector not found");
+  const connectorID = params.connector_id;
+  const p = params.request_id === undefined ? hub.pendingPairs.get(connectorID) : undefined;
+  const id = p ? legacyIDs.get(p) : params.request_id;
+  if (typeof connectorID !== "string" || !connectorID || typeof id !== "string" || !id || id.length > 64) {
+    sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "请选择当前待接入申请");
     return;
   }
-  // 签发设备密钥：owner = 配对码归属用户，明文只随 connector.credential 推一次
-  const { plaintext, hash } = generateDeviceKey();
-  await db.createDeviceKey({
-    id: crypto.randomUUID(), owner_id: p.ownerID,
-    name: `connector:${p.connectorID}`, key_hash: hash,
-  });
-  await db.markPairingCodeUsed(p.codeID);
-  hub.pendingPairs.delete(p.connectorID);
-  sendMsg(p.conn.ws, proto.newNotification(proto.METHOD_CONNECTOR_CREDENTIAL, {
-    connector_id: p.connectorID, key: plaintext,
-  } satisfies proto.ConnectorCredentialParams));
-  logger.info("connector approved", { connector_id: p.connectorID, owner_id: p.ownerID, by: user.userID });
-  // 凭证已投递，配对连接使命完成；client 落盘后用 key 重连走 connector.hello
-  setTimeout(() => p.conn.ws.close(1000, "credential delivered"), 500).unref();
+  const legacy = p ? generateDeviceKey() : undefined;
+  try {
+    await decidePairing(db, user.userID, connectorID, id, approve, p && legacy
+      ? { hash: legacy.hash, isOpen: () => hub.pendingPairs.get(connectorID) === p && p.conn.ws.readyState === 1 }
+      : undefined);
+  } catch (error) {
+    if (!(error instanceof PairingError)) throw error;
+    sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, error.message);
+    return;
+  }
+  if (p && legacy) {
+    if (hub.pendingPairs.get(connectorID) === p) hub.pendingPairs.delete(connectorID);
+    if (approve) {
+      sendMsg(p.conn.ws, proto.newNotification(proto.METHOD_CONNECTOR_CREDENTIAL, {
+        connector_id: connectorID, key: legacy.plaintext,
+      } satisfies proto.ConnectorCredentialParams));
+      setTimeout(() => p.conn.ws.close(1000, "credential delivered"), 500).unref();
+    } else p.conn.ws.close(4001, "pairing rejected");
+  }
+  logger.info(approve ? "connector approved" : "connector rejected", { connector_id: connectorID, by: user.userID });
   sendMsg(user.ws, proto.newResponse(msg.id ?? "", { status: "ok" }));
 }
 
-export async function handleConnectorReject(hub: Hub, user: UserConn, msg: proto.Message, db: Db): Promise<void> {
-  if (!(await requireAdmin(hub, user, msg, db))) return;
-  const params = proto.decodeParams<proto.ConnectorApproveParams>(msg);
-  const p = hub.pendingPairs.get(params.connector_id);
-  if (!p) {
-    sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "pending connector not found");
-    return;
-  }
-  hub.pendingPairs.delete(p.connectorID);
-  // 配对码不消耗，持码方可换 connector_id 重试或让管理员重新审批
-  logger.info("connector rejected", { connector_id: p.connectorID, by: user.userID });
-  p.conn.ws.close(4001, "pairing rejected");
-  sendMsg(user.ws, proto.newResponse(msg.id ?? "", { status: "ok" }));
+export function handleConnectorApprove(hub: Hub, user: UserConn, msg: proto.Message, db: Db): Promise<void> {
+  return settlePairing(hub, user, msg, db, true);
 }
 
-// client 凭配对码接入（?pair=1 无凭证连接）：校验码 → 挂起等审批
+export function handleConnectorReject(hub: Hub, user: UserConn, msg: proto.Message, db: Db): Promise<void> {
+  return settlePairing(hub, user, msg, db, false);
+}
+
+function pairingField(value: unknown, limit = 128): string {
+  if (typeof value !== "string" || !value.trim() || value.length > limit || /[\x00-\x1f\x7f]/.test(value)) {
+    throw new PairingError("配对参数无效");
+  }
+  return value.trim();
+}
+
 export async function handleConnectorPair(hub: Hub, agent: AgentConn, msg: proto.Message): Promise<void> {
-  if (!hub.db) {
+  const db = hub.db;
+  if (!db) {
     sendError(agent.ws, msg.id, proto.ERR_INTERNAL_ERROR, "storage unavailable");
     return;
   }
-  const params = proto.decodeParams<proto.ConnectorPairParams>(msg);
-  const connectorID = params.connector_id?.trim();
-  if (!connectorID || !params.code?.trim()) {
-    sendError(agent.ws, msg.id, proto.ERR_INVALID_PARAMS, "code and connector_id required");
-    return;
+  try {
+    const params = proto.decodeParams<proto.ConnectorPairParams>(msg);
+    const connectorID = pairingField(params.connector_id);
+    const code = params.code === undefined ? undefined : pairingField(params.code, 256);
+    const key = params.claim_key;
+    if ((key !== undefined && (typeof key !== "string" || !/^amk_[0-9a-f]{64}$/.test(key))) ||
+        (!key && (!code || params.cancel)) || (params.cancel !== undefined && typeof params.cancel !== "boolean")) {
+      throw new PairingError("配对凭据格式无效");
+    }
+    const platform = params.platform === undefined ? undefined : {
+      os: pairingField(params.platform?.os), arch: pairingField(params.platform?.arch),
+      ...(params.platform?.hostname ? { hostname: pairingField(params.platform.hostname, 255) } : {}),
+    };
+    const version = params.version ? pairingField(params.version) : undefined;
+    const legacy = key ? undefined : generateDeviceKey();
+    const row = await submitPairing(db, { codeHash: code ? hashDeviceKey(code) : undefined, legacyKeyHash: legacy?.hash,
+      claimHash: key ? hashDeviceKey(key) : undefined, connectorID, platform, version, ip: agent.ip, cancel: params.cancel });
+    if (row.status === "approved" && code) {
+      logger.info("connector approved by account policy", { owner_id: row.owner_id, connector_id: connectorID });
+    }
+    if (key) {
+      sendMsg(agent.ws, proto.newResponse(msg.id ?? "", {
+        status: row.status, request_id: row.id, expires_at: row.expires_at,
+      } satisfies proto.ConnectorPairResult));
+      return;
+    }
+    if (legacy && row.status === "approved") {
+      // Old clients switch to credential reception upon the pending response.
+      sendMsg(agent.ws, proto.newResponse(msg.id ?? "", { status: "pending" } satisfies proto.ConnectorPairResult));
+      sendMsg(agent.ws, proto.newNotification(proto.METHOD_CONNECTOR_CREDENTIAL, {
+        connector_id: connectorID, key: legacy.plaintext,
+      } satisfies proto.ConnectorCredentialParams));
+      setTimeout(() => agent.ws.close(1000, "credential delivered"), 500).unref();
+      return;
+    }
+    const old = hub.pendingPairs.get(connectorID);
+    if (old && old.conn.ws !== agent.ws) old.conn.ws.close(4001, "superseded by new pairing");
+    const p: PendingPair = { connectorID, ownerID: row.owner_id, codeID: row.code_id, conn: agent,
+      platform, version, ip: agent.ip, pairedAt: row.paired_at };
+    const release = () => {
+      if (hub.pendingPairs.get(connectorID) === p) hub.pendingPairs.delete(connectorID);
+      void releaseLegacyPairing(db, row.id).catch(() => logger.warn("legacy pairing cleanup deferred"));
+    };
+    if (agent.ws.readyState !== 1) { release(); return; }
+    legacyIDs.set(p, row.id);
+    hub.pendingPairs.set(connectorID, p);
+    agent.ws.once("close", release);
+    sendMsg(agent.ws, proto.newResponse(msg.id ?? "", { status: "pending" } satisfies proto.ConnectorPairResult));
+  } catch (error) {
+    if (!(error instanceof PairingError)) throw error;
+    sendError(agent.ws, msg.id, proto.ERR_INVALID_PARAMS, error.message);
+    agent.ws.close(4001, "invalid pairing request");
   }
-  const code = await hub.db.getPairingCodeByHash(hashDeviceKey(params.code.trim()));
-  if (!code || code.used_at !== null || code.expires_at <= Date.now()) {
-    sendError(agent.ws, msg.id, proto.ERR_INVALID_PARAMS, "invalid or expired pairing code");
-    agent.ws.close(4001, "invalid pairing code");
-    return;
-  }
-  // 同 connector_id 重复 pair：踢掉旧的挂起连接
-  const old = hub.pendingPairs.get(connectorID);
-  if (old && old.conn.ws !== agent.ws) old.conn.ws.close(4001, "superseded by new pairing");
-  hub.pendingPairs.set(connectorID, {
-    connectorID,
-    ownerID: code.owner_id,
-    codeID: code.id,
-    conn: agent,
-    platform: params.platform,
-    version: params.version,
-    ip: agent.ip,
-    pairedAt: Date.now(),
-  });
-  logger.info("connector pairing pending", { connector_id: connectorID, owner_id: code.owner_id });
-  sendMsg(agent.ws, proto.newResponse(msg.id ?? "", { status: "pending" } satisfies proto.ConnectorPairResult));
 }
-
 
 export function brandInfoOf(b: DbAgentBrand): proto.BrandInfo {
   let caps: proto.Capability[] = [];
@@ -448,7 +526,8 @@ export async function handleBrandUpdate(hub: Hub, user: UserConn, msg: proto.Mes
     disabled: params.disabled ?? false,
   });
   await hub.reloadBrands();
-  hub.broadcastAgentList();
+  if (!!existing.disabled !== !!params.disabled) hub.notifyDirectoryChanged();
+  else hub.broadcastAgentList();
   // launch_cmd/capabilities 可能变了：全量重推各 connector 的目标集，client 侧对账重建
   for (const connectorID of hub.connectors.keys()) {
     await hub.pushConnectorSync(connectorID);
@@ -493,7 +572,7 @@ export async function handleBrandDelete(hub: Hub, user: UserConn, msg: proto.Mes
     return;
   }
   await hub.reloadBrands();
-  hub.broadcastAgentList();
+  hub.notifyDirectoryChanged();
   sendMsg(user.ws, proto.newResponse(msg.id ?? "", { status: "ok" }));
 }
 
@@ -522,6 +601,7 @@ export async function handleAgentReject(hub: Hub, user: UserConn, msg: proto.Mes
     return;
   }
   hub.applyAgentApproval(params.agent_id, "rejected");
+  hub.notifyDirectoryChanged();
   if (hub.bus) {
     hub.bus.publishAgentApproval(params.agent_id, "rejected")
       .catch((e) => logger.error("bus publish approval failed", { error: String(e) }));
@@ -595,6 +675,7 @@ export async function handleAgentAssign(hub: Hub, user: UserConn, msg: proto.Mes
 export async function doRemoveAgent(hub: Hub, db: Db, row: DbAgent): Promise<void> {
   await db.unassignAgent(row.id);
   hub.unregisterAgent(row.id);
+  hub.notifyDirectoryChanged();
   await hub.pushConnectorSync(row.connector_id ?? "");
 }
 
@@ -646,17 +727,42 @@ export async function handleAgentRestart(hub: Hub, user: UserConn, msg: proto.Me
 // Agent 注册：治理模式（品牌目录非空）下必须带合法 brand_id，名称/能力以品牌行覆盖；
 // client 主动注册进入 pending 待审批，页面分配的实例（agents 行已存在且 approved）直接通过。
 // 一条连接可托管多个 agent（connector 模式）：每次注册创建独立 AgentConn，共享 ws。
-export async function handleAgentRegister(hub: Hub, base: AgentConn, params: proto.RegisterParams, msg: proto.Message): Promise<void> {
+export async function handleAgentRegister(hub: Hub, base: AgentConn, request: proto.AgentRegisterRequest, msg: proto.Message): Promise<void> {
   const reject = (code: number, m: string): void => {
     sendError(base.ws, msg.id, code, m);
     base.ws.close(4001, m);
   };
-  if (!params.agent_id) {
+  if (!request || typeof request !== "object" || Array.isArray(request)) {
+    reject(proto.ERR_INVALID_PARAMS, "invalid registration");
+    return;
+  }
+  let profile: proto.BoundAgentProfile | undefined;
+  if (base.peerIdentity) {
+    // The key can be revoked or approval withdrawn after auth but before
+    // register. Refresh the authoritative binding before making a route live.
+    if (hub.db && base.deviceKeyID && !base.connectorID && !base.boundConnectorID) {
+      profile = await resolvePeerCredential(hub.db, base.deviceKeyID, base.peerIdentity, base.ownerID);
+    }
+    if (!profile || (request.agent_id !== undefined && request.agent_id !== profile.agent_id)
+        || (request.brand_id !== undefined && request.brand_id !== profile.brand_id)) {
+      reject(proto.ERR_UNAUTHORIZED, "invalid credential or instance/brand mismatch");
+      return;
+    }
+    if (hub.governanceOn() && !profile.brand_id) {
+      reject(proto.ERR_INVALID_PARAMS, "bind an enabled brand to this instance in the credentials page");
+      return;
+    }
+  }
+  const id = profile?.agent_id ?? request.agent_id;
+  if (typeof id !== "string" || !id) {
     reject(proto.ERR_INVALID_PARAMS, "agent_id required");
     return;
   }
+  const params: proto.RegisterParams = {
+    ...request, agent_id: id, capabilities: request.capabilities ?? [],
+  };
   let brand: DbAgentBrand | undefined;
-  if (hub.governanceOn()) {
+  if (!profile && hub.governanceOn()) {
     if (!hub.db || !params.brand_id) {
       reject(proto.ERR_INVALID_PARAMS, "brand_id required (governance mode)");
       return;
@@ -667,8 +773,16 @@ export async function handleAgentRegister(hub: Hub, base: AgentConn, params: pro
       return;
     }
   }
-  let approval = "approved";
-  const row = hub.db ? await hub.db.getAgentRow(params.agent_id) : undefined;
+  let approval = profile?.approval_status ?? "approved";
+  const row = !profile && hub.db ? await hub.db.getAgentRow(params.agent_id) : undefined;
+  if (row?.agent_identity) {
+    reject(proto.ERR_UNAUTHORIZED, "dedicated instance key required");
+    return;
+  }
+  if (base.boundConnectorID && (base.connectorID !== base.boundConnectorID || row?.connector_id !== base.boundConnectorID)) {
+    reject(proto.ERR_UNAUTHORIZED, "device may register only agents assigned to this connector");
+    return;
+  }
   // 已存在的 agent 归属他人时拒绝注册：upsert 的 ON DUPLICATE KEY 会用当前凭据
   // 覆写 owner_id，不拦的话任何持有效 token 的用户都能抢注他人 agent_id、
   // 踢掉正主连接并接管路由。admin 转移归属后，旧属主重连同样走此拒绝。
@@ -679,40 +793,49 @@ export async function handleAgentRegister(hub: Hub, base: AgentConn, params: pro
     reject(proto.ERR_UNAUTHORIZED, "agent_id owned by another user");
     return;
   }
-  if (hub.governanceOn() && hub.db) {
+  if (!profile && hub.governanceOn() && hub.db) {
     if (row?.approval_status === "rejected") {
       reject(proto.ERR_UNAUTHORIZED, "registration rejected");
       return;
     }
     if (!row) {
-      await hub.db.createPendingAgent({
+      const decision = await hub.db.createRegisteredAgent({
         id: params.agent_id,
         owner_id: base.ownerID,
         name: brand?.name ?? params.name ?? params.agent_id,
         brand_id: brand?.id ?? null,
       });
-      approval = "pending";
-      logger.info("agent pending approval", { agent_id: params.agent_id, owner_id: base.ownerID });
+      if (!decision) {
+        reject(proto.ERR_UNAUTHORIZED, "account unavailable");
+        return;
+      }
+      approval = decision;
+      logger.info(approval === "approved" ? "agent approved by account policy" : "agent pending approval",
+        { agent_id: params.agent_id, owner_id: base.ownerID });
     } else if (row.approval_status === "pending") {
       approval = "pending";
     }
   }
+  if (base.ws.readyState !== 1) return;
+  if (profile) base.id = profile.agent_id;
   let brandCaps: proto.Capability[] = [];
   try { brandCaps = brand?.capabilities ? JSON.parse(brand.capabilities) as proto.Capability[] : []; } catch { /* 忽略坏数据 */ }
   const a: AgentConn = {
     id: params.agent_id,
     ownerID: base.ownerID, // Owner comes from token; register params owner is ignored for security.
-    name: row?.name || brand?.name
+    name: profile?.name || row?.name || brand?.name
       || (params.name !== "" && params.name !== undefined ? params.name : params.agent_id),
     ws: base.ws,
-    capabilities: brand ? brandCaps : (params.capabilities ?? []),
+    capabilities: profile?.brand_id ? profile.capabilities :
+      brand ? brandCaps : (request.capabilities ?? profile?.capabilities ?? []),
     platform: params.platform ?? base.platform,
     status: proto.AGENT_STATUS_ONLINE,
     lastHeartbeat: Date.now(),
     alive: true,
     deviceKeyID: base.deviceKeyID,
+    peerIdentity: base.peerIdentity,
     ip: base.ip,
-    brandID: brand?.id ?? row?.brand_id ?? undefined,
+    brandID: profile?.brand_id ?? brand?.id ?? row?.brand_id ?? undefined,
     connectorID: row?.connector_id ?? undefined,
     approval,
   };

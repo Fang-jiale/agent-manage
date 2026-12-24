@@ -56,6 +56,7 @@ export async function handleUserSetRole(hub: Hub, user: UserConn, msg: proto.Mes
   }
   hub.invalidateAdminCache(params.id);
   hub.kickUser(params.id); // isAdmin 缓存在连接上，强制重连刷新
+  hub.notifyDirectoryChanged();
   sendMsg(user.ws, proto.newResponse(msg.id ?? "", { status: "ok" }));
 }
 
@@ -95,6 +96,7 @@ export async function handleUserCreate(hub: Hub, user: UserConn, msg: proto.Mess
     display_name: null,
   };
   await db.createUser(u);
+  hub.notifyDirectoryChanged();
   sendMsg(user.ws, proto.newResponse(msg.id ?? "", userInfoOf(u)));
 }
 
@@ -117,6 +119,7 @@ export async function handleUserDelete(hub: Hub, user: UserConn, msg: proto.Mess
   // 数据清理单事务原子完成（purge + agent 行 + 用户行）：此前三段分离的 await
   // 中途崩溃会留下"数据已清但账号还能登录"的半删除用户。hub 侧注销在事务成功后执行
   await db.deleteUserCompletely(params.id);
+  hub.notifyDirectoryChanged();
   for (const row of agents) {
     hub.unregisterAgent(row.id);
     await hub.pushConnectorSync(row.connector_id ?? "");
@@ -140,6 +143,7 @@ export async function handleUserDisable(hub: Hub, user: UserConn, msg: proto.Mes
   }
   hub.invalidateAdminCache(params.id);
   if (params.disabled) hub.kickUser(params.id);
+  hub.notifyDirectoryChanged();
   sendMsg(user.ws, proto.newResponse(msg.id ?? "", { status: "ok" }));
 }
 

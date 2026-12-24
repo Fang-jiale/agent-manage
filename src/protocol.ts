@@ -39,12 +39,37 @@ export const AUTH_TIMEOUT_MS = 10_000;
 
 export interface AuthParams {
   token?: string; // JWT（/ws/admin 与 /ws/agent 均可）
-  key?: string; // 设备密钥（仅 /ws/agent）
+  key?: string; // 接入凭证（仅 /ws/agent）
 }
+
+// Only an instance-scoped credential can supply registration defaults.
+// The endpoint generation, key ID, owner and local launch details stay private.
+export interface BoundAgentProfile {
+  agent_id: string;
+  brand_id: string | null;
+  brand_name: string | null;
+  name: string;
+  capabilities: Capability[];
+  approval_status: "approved" | "pending";
+}
+
+export type AuthResult = { status: "ok" } | ({ status: "ok" } & BoundAgentProfile);
 
 export const METHOD_AGENT_CHAT = "agent.chat";
 export const METHOD_AGENT_CANCEL = "agent.cancel";
 export const METHOD_AGENT_RESPOND = "agent.respond";
+
+// Autonomous traffic stays on the device channel. No user JWT, group or parent task.
+export const METHOD_PEER_DIRECTORY = "agent.directory.list";
+export const METHOD_PEER_MESSAGE_SEND = "agent.message.send";
+export const METHOD_PEER_MESSAGE_LIST = "agent.message.list";
+export const METHOD_PEER_MESSAGE_HISTORY = "agent.message.history";
+export const METHOD_PEER_MESSAGE_READ = "agent.message.read";
+export const METHOD_PEER_MESSAGE_RECEIVED = "agent.message.received";
+export const METHOD_PEER_TASK_CREATE = "agent.task.create";
+export const METHOD_PEER_TASK_GET = "agent.task.get";
+export const METHOD_PEER_TASK_CANCEL = "agent.task.cancel";
+export const METHOD_PEER_TASK_PROGRESS = "agent.task.progress";
 
 export const METHOD_ADMIN_AGENT_LIST = "admin.agentList";
 export const METHOD_ADMIN_AGENT_EVENT = "admin.agent.event";
@@ -55,13 +80,18 @@ export const METHOD_PROGRESS = "$/progress";
 export const METHOD_TASK_CREATE = "task.create";
 export const METHOD_TASK_CANCEL = "task.cancel";
 export const METHOD_TASK_RESPOND = "task.respond";
+export const METHOD_TASK_LIST = "task.list";
+export const METHOD_TASK_CHANGED = "task.changed";
 export const METHOD_TASK_INVOKE = "task.invoke";                // 本地 Agent → AgentClient：管理者编排发起
 export const METHOD_TASK_SUBTASK_RESULT = "task.subtask_result"; // AgentClient → 本地 Agent：子任务结果回推
 
 export const METHOD_SESSION_LIST = "session.list";
+export const METHOD_SESSION_INFO = "session.info";
 export const METHOD_SESSION_CREATE = "session.create";
 export const METHOD_SESSION_RENAME = "session.rename";
 export const METHOD_SESSION_DELETE = "session.delete";
+export const METHOD_SESSION_CLEAR = "session.clear";
+export const METHOD_SESSION_CHANGED = "session.changed";
 export const METHOD_SESSION_SET_WORKDIR = "session.set_workdir";
 export const METHOD_MESSAGE_LIST = "message.list";
 
@@ -85,6 +115,16 @@ export const METHOD_AGENT_TASK_RESULT = "agent.task.result";  // gateway → man
 export const METHOD_RUN_LIST = "run.list";
 
 export const METHOD_USER_LIST = "user.list";
+export const METHOD_DIRECTORY_LIST = "directory.list";
+export const METHOD_DIRECTORY_SET = "directory.set";
+export const METHOD_DIRECTORY_REMOVE = "directory.remove";
+export const METHOD_DIRECTORY_CHANGED = "directory.changed";
+export const METHOD_DIRECTORY_PRESENCE = "directory.presence";
+export const METHOD_DIRECT_LIST = "direct.list";
+export const METHOD_DIRECT_HISTORY = "direct.history";
+export const METHOD_DIRECT_SEND = "direct.send";
+export const METHOD_DIRECT_READ = "direct.read";
+export const METHOD_DIRECT_CHANGED = "direct.changed";
 export const METHOD_USER_CREATE = "user.create";
 export const METHOD_USER_DISABLE = "user.disable";
 export const METHOD_USER_RESET_PASSWORD = "user.reset_password";
@@ -277,6 +317,9 @@ export interface RegisterParams {
   platform?: PlatformInfo;
   brand_id?: string; // 治理模式下必填；name/capabilities 以品牌目录为准被网关覆盖
 }
+
+// A native agent can confirm its bound profile with just system.register {}.
+export type AgentRegisterRequest = Partial<RegisterParams>;
 
 export interface RegisterResult {
   status: string;
@@ -503,14 +546,31 @@ export interface SessionInfo {
   updated_at: number;
   message_count?: number;
   preview?: string; // 最后一条消息摘要（session.list 下发）
+  history_version?: number; // 会话记录变更版本；条件读取使用
 }
 
 export interface SessionListParams {
   agent_id?: string;
+  if_version?: string;
 }
 
 export interface SessionListResult {
   sessions: SessionInfo[];
+  version?: string;
+  not_modified?: boolean;
+}
+
+export interface SessionInfoParams {
+  id: string;
+  if_version?: number;
+}
+
+export interface SessionInfoResult {
+  has_active_tasks?: boolean;
+  session?: SessionInfo;
+  deleted?: boolean;
+  not_modified?: boolean;
+  history_version?: number;
 }
 
 export interface SessionCreateParams {
@@ -534,10 +594,64 @@ export interface SessionDeleteParams {
   id: string;
 }
 
+export interface SessionChangedParams {
+  session_id: string;
+  agent_id?: string;
+  deleted?: boolean;
+  messages_cleared?: boolean;
+}
+
+export interface ActiveSessionTask {
+  task_id: string;
+  session_id: string;
+  agent_id: string;
+  group_id?: string;
+  parent_task_id?: string;
+  created_at: number;
+  content: { chunks: LocalAgentChunk[] };
+  status: "running" | "waiting";
+}
+
+// Owner-scoped global work queue. Summaries never contain message/tool payloads.
+export interface TaskSummary {
+  task_id: string;
+  session_id: string;
+  agent_id: string;
+  group_id?: string;
+  parent_task_id?: string;
+  created_at: number;
+  updated_at: number;
+  status: "running" | "waiting";
+  waiting_count: number;
+}
+
+export interface TaskListParams {
+  status?: "active" | "running" | "waiting";
+  limit?: number;
+  cursor?: string;
+  if_version?: string;
+}
+
+export interface TaskListResult {
+  tasks: TaskSummary[];
+  counts: { running: number; waiting: number };
+  version: string;
+  not_modified?: boolean;
+  next_cursor?: string;
+}
+
+export interface TaskChangedParams {
+  task_id: string;
+  session_id: string;
+  removed?: boolean;
+}
+
 export interface MessageListParams {
   session_id: string;
   limit?: number;
   before?: number;
+  before_id?: string; // Stable tie-breaker for messages sharing a millisecond timestamp.
+  if_version?: number; // Only used for latest history; active tasks always return a full snapshot.
 }
 
 export interface StoredMessage {
@@ -553,6 +667,9 @@ export interface StoredMessage {
 export interface MessageListResult {
   messages: StoredMessage[];
   total: number;
+  active_tasks: ActiveSessionTask[];
+  history_version?: number;
+  not_modified?: boolean;
 }
 
 export interface UserInfo {
@@ -620,16 +737,26 @@ export interface OverviewResult {
 
 export interface DeviceKeyCreateParams {
   name: string;
+  agent_id?: string;
+  brand_id?: string;
   owner_id?: string; // 仅 admin 可代他人创建
 }
 
 export interface DeviceKeyCreateResult {
   id: string;
+  agent_id?: string;
+  brand_id?: string | null;
+  brand_name?: string | null;
+  approval_status?: string;
   key: string; // 明文仅此一次返回
 }
 
 export interface DeviceKeyInfo {
   id: string;
+  agent_id?: string;
+  brand_id?: string | null;
+  brand_name?: string | null;
+  connector_id?: string;
   owner_id: string;
   name: string;
   created_at: number;
@@ -824,20 +951,27 @@ export interface PairingCodeDeleteParams {
   id: string;
 }
 
-// client 凭配对码请求接入（无需已有凭证）；批准前连接挂起等待
+// Only the initial asynchronous submission needs the one-time code.
 export interface ConnectorPairParams {
-  code: string;
+  code?: string;
+  claim_key?: string;
+  cancel?: boolean;
   connector_id: string;
   platform?: PlatformInfo;
   version?: string;
 }
 
 export interface ConnectorPairResult {
-  status: "pending"; // 已受理，等待管理员审批；批准后推送 connector.credential
+  status: "pending" | "approved" | "rejected" | "expired" | "revoked" | "cancelled";
+  request_id?: string;
+  expires_at?: number;
 }
 
-// 待接入 connector（内存态，网关重启后 client 会重试 pair）
+// Persistent requests and legacy live connections share the approval list.
 export interface PendingConnectorInfo {
+  request_id?: string;
+  expires_at?: number;
+  asynchronous?: boolean;
   connector_id: string;
   owner_id: string; // 配对码归属用户，批准后密钥归该用户
   code_id: string;
@@ -853,6 +987,7 @@ export interface ConnectorPendingListResult {
 
 export interface ConnectorApproveParams {
   connector_id: string;
+  request_id?: string;
 }
 
 // 批准后网关推送给 client 的凭证，client 落盘后凭 key 走 connector.hello

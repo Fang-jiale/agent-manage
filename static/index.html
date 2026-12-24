@@ -14,6 +14,9 @@
     <meta name="apple-mobile-web-app-title" content="YwMatrix">
     <link rel="stylesheet" href="/static/shared.css">
     <link rel="stylesheet" href="/static/index.css">
+    <link rel="stylesheet" href="/static/team-workspace.css">
+    <link rel="stylesheet" href="/static/people.css">
+    <link rel="stylesheet" href="/static/direct-chat.css">
 </head>
 <body>
     <div id="app">
@@ -25,6 +28,10 @@
                     <span class="rail-badge" id="railUnreadBadge"></span>
                 </span>
                 <span class="rail-label">消息</span>
+            </button>
+            <button class="rail-item" data-section="directory" title="组织通讯录">
+                <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="3" y="2" width="14" height="16" rx="3"/><path d="M1.5 6h3M1.5 10h3M1.5 14h3M7 14c0-3.4 6-3.4 6 0"/><circle cx="10" cy="7.5" r="2"/></svg>
+                <span class="rail-label">通讯录</span>
             </button>
             <button class="rail-item" data-section="agents" title="智能体">
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="3" width="11" height="9" rx="1.5"/><path d="M5.5 6.5L7.5 8l-2 1.5M9 10h2"/></svg>
@@ -55,8 +62,21 @@
                     <div class="section-label">消息</div>
                     <input type="text" name="user" tabindex="-1" aria-hidden="true" autocomplete="username" style="position:absolute;left:-9999px;width:1px;height:1px;opacity:0">
                     <input type="password" name="pass" tabindex="-1" aria-hidden="true" autocomplete="current-password" style="position:absolute;left:-9999px;width:1px;height:1px;opacity:0">
-                    <input type="search" name="sessionsearch" class="session-search" id="sessionSearch" placeholder="搜索会话…" autocomplete="nope" spellcheck="false" readonly onfocus="this.removeAttribute('readonly')">
+                    <input type="search" name="sessionsearch" class="session-search" id="sessionSearch" placeholder="搜索同事、智能体或会话" autocomplete="nope" spellcheck="false" readonly onfocus="this.removeAttribute('readonly')">
+                    <div class="inbox-filter" id="inboxFilter" role="group" aria-label="消息类型"><button type="button" data-inbox="all" aria-pressed="true">全部</button><button type="button" data-inbox="human" aria-pressed="false">同事</button><button type="button" data-inbox="digital" aria-pressed="false">数字员工</button><button type="button" data-inbox="private" aria-pressed="false">个人</button></div>
                     <div id="sessionList"></div>
+                </div>
+                <div class="sidebar-panel" id="panelDirectory">
+                    <div class="section-label">组织通讯录<button type="button" class="people-link" id="directoryRefresh">刷新</button></div>
+                    <div id="directoryMe"></div>
+                    <input type="search" class="session-search" id="directorySearch" placeholder="姓名、工号、部门或岗位" aria-label="搜索通讯录" autocomplete="off" maxlength="120">
+                    <div class="inbox-filter" role="group" aria-label="通讯录类型" id="directoryKinds">
+                        <button type="button" data-kind="all" aria-pressed="true">全部</button>
+                        <button type="button" data-kind="human" aria-pressed="false">真人</button>
+                        <button type="button" data-kind="digital" aria-pressed="false">数字员工</button>
+                    </div>
+                    <p class="directory-note" id="directoryStatus" role="status"></p>
+                    <div id="directoryTree"></div>
                 </div>
                 <div class="sidebar-panel" id="panelAgents">
                     <div class="section-label">智能体</div>
@@ -65,7 +85,7 @@
                 <div class="sidebar-panel" id="panelGroups">
                     <div class="section-label">
                         群组
-                        <button class="icon-btn" id="newGroupBtn" title="新建群组（多 智能体 沟通）">
+                        <button class="icon-btn" id="newGroupBtn" title="新建群组（多智能体沟通）">
                             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3v10M3 8h10"/></svg>
                         </button>
                     </div>
@@ -74,7 +94,7 @@
             </div>
         </aside>
 
-        <main class="main">
+        <main class="main" id="mainPane">
             <header class="main-header">
                 <button class="icon-btn menu-toggle" id="menuToggle" title="菜单">
                     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2 4h12M2 8h12M2 12h12"/></svg>
@@ -85,7 +105,8 @@
                 <div class="header-info">
                     <div class="header-title-row">
                         <span class="status-dot" id="chatStatusDot" style="display:none"></span>
-                        <span class="header-title" id="chatTitle">选择一个智能体 开始对话</span>
+                        <span class="header-title" id="chatTitle">选择一个智能体开始对话</span>
+                        <span id="chatIdentity"></span>
                         <button class="icon-btn session-menu-btn" id="sessionMenuBtn" title="切换历史会话" style="display:none">
                             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6l4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/></svg>
                         </button>
@@ -101,8 +122,9 @@
                         <summary class="icon-btn" aria-label="更多会话操作" title="更多会话操作">•••</summary>
                         <div class="chat-actions-popover">
                             <button id="newChatBtn">新建会话</button>
+                            <button class="danger" id="discardDraftBtn" hidden>放弃未发送草稿…</button>
                             <button id="dashboardBtn">返回工作台</button>
-                            <button id="agentDetailsBtn">查看 智能体 详情</button>
+                            <button id="agentDetailsBtn">打开工位</button>
                             <button id="exportChatBtn">导出 Markdown</button>
                             <hr>
                             <button class="danger" id="clearChatBtn">清空会话消息…</button>
@@ -112,6 +134,10 @@
                 </div>
             </header>
             <div class="connection-banner" id="connectionBanner" role="status" hidden></div>
+            <div class="agent-availability" id="agentAvailability" role="status" hidden>
+                <p id="agentAvailabilityText"></p>
+                <div><button class="btn btn-ghost" id="offlineAgentDetails">查看智能体详情</button><button class="btn btn-ghost" id="offlinePickAgent">选择其他智能体</button></div>
+            </div>
 
             <div class="chat-search" id="chatSearch">
                 <input type="text" id="chatSearchInput" placeholder="搜索当前会话的消息…">
@@ -132,33 +158,76 @@
 
             <div class="chat-container" id="chatContainer">
                 <div class="chat-inner">
-                    <div class="empty-state" id="emptyState">
-                        <div class="empty-mark brand-mark"><img class="logo-svg" style="width:48px;height:48px" src="/static/logo.svg" alt=""></div>
-                        <h3 id="dashGreeting">欢迎使用 YwMatrix</h3>
-                        <p class="dash-sub" id="dashDescription">选择一个智能体，开始你的第一段对话。</p>
-                        <div class="onboarding" id="dashOnboarding" hidden>
-                            <ol>
-                                <li><strong>连接终端</strong><span>在个人中心生成配对码，连接你的电脑。</span></li>
-                                <li><strong>准备 智能体</strong><span>完成接入审批并添加 智能体 实例。</span></li>
-                                <li><strong>开始对话</strong><span>智能体 上线后，即可发送任务并查看结果。</span></li>
-                            </ol>
-                            <a class="btn btn-primary" href="/admin#connect">接入第一台设备</a>
-                            <a class="onboarding-help" href="/docs#quickstart" target="_blank">查看接入指南</a>
+                    <div class="empty-state team-home" id="emptyState">
+                        <section class="home-attention" id="homeAttention" aria-labelledby="homeAttentionTitle">
+                            <h4 class="home-section-title" id="homeAttentionTitle" tabindex="-1">需要你处理 <span class="home-count" id="homeAttentionCount"></span></h4>
+                            <div class="home-attention-list" id="dashTasks"></div>
+                        </section>
+                        <div class="home-main">
+                        <section class="home-start" aria-labelledby="dashGreeting">
+                            <header class="home-start-head">
+                                <div class="home-start-title">
+                                    <h3 id="dashGreeting">欢迎使用 YwMatrix</h3>
+                                    <p class="dash-sub" id="dashDescription">选择一位智能体，交代一项任务。</p>
+                                </div>
+                                <div class="home-sync-area"><p class="home-sync-note" id="homeSyncNote" role="status" hidden></p><button type="button" class="home-text-action" id="homeSyncRetry" data-retry-task-summary hidden>重试同步</button></div>
+                            </header>
+                            <h4 class="visually-hidden" id="homeComposerTitle">交代任务</h4>
+                            <div class="home-composer-head">
+                                <label class="home-recipient" for="homeRecipient">
+                                    <span class="home-field-label">交给</span>
+                                    <span class="home-recipient-portrait" id="homeRecipientPortrait" aria-hidden="true"></span>
+                                    <select id="homeRecipient" aria-describedby="homeRecipientStatus"></select>
+                                </label>
+                                <span class="home-recipient-status" id="homeRecipientStatus"></span>
+                                <button type="button" class="home-workdir" id="homeWorkdirBtn" hidden></button>
+                            </div>
+                            <div class="home-composer-slot" id="homeComposerSlot"></div>
+                        </section>
+                        <section class="home-team" aria-labelledby="dashRecentTitle">
+                            <div class="home-team-head">
+                                <h4 class="home-section-title" id="dashRecentTitle">我的智能体团队 <span class="home-count" id="homeTeamCount"></span></h4>
+                                <div class="home-segmented" role="group" aria-label="团队显示方式">
+                                    <button type="button" data-team-view="grid" aria-pressed="true">卡片</button>
+                                    <button type="button" data-team-view="list" aria-pressed="false">列表</button>
+                                </div>
+                            </div>
+                            <div class="home-agent-tools" role="search" aria-label="查找已接入的 Agent">
+                                <input type="search" id="homeAgentSearch" data-key="agent-search" maxlength="160" autocomplete="off" placeholder="搜索名称、品牌、终端或能力" aria-label="搜索已接入的 Agent">
+                                <select id="homeAgentStatus" data-key="agent-status" aria-label="按 Agent 状态筛选">
+                                    <option value="all">全部状态</option><option value="online">在线</option><option value="working">运行中</option><option value="waiting">待确认</option><option value="offline">离线</option><option value="unknown">状态待同步</option>
+                                </select>
+                                <button type="button" class="home-text-action" data-clear-agent-filters data-key="agent-clear" hidden>清除筛选</button>
+                                <span class="home-filter-result" id="homeAgentResultCount" role="status" aria-live="polite"></span>
+                            </div>
+                            <p class="home-hint" id="homeTeamHint">方向键在智能体之间移动，Enter 打开工位</p>
+                            <div class="onboarding" id="dashOnboarding" hidden>
+                                <ol>
+                                    <li><strong>连接终端</strong><span>在管理页面的“接入设备”中生成配对码，连接你的电脑。</span></li>
+                                    <li><strong>准备智能体</strong><span>完成接入审批并添加智能体实例。</span></li>
+                                    <li><strong>开始对话</strong><span>智能体上线后，即可发送任务并查看结果。</span></li>
+                                </ol>
+                                <a class="btn btn-primary" href="/admin#connect">接入第一台设备</a>
+                                <a class="onboarding-help" href="/docs#quickstart" target="_blank">查看接入指南</a>
+                            </div>
+                            <div class="home-registry-note" id="homeAgentRegistryNote" role="status" hidden><span id="homeAgentRegistryMessage"></span><button type="button" class="home-text-action" id="homeAgentRegistryRetry" data-retry-agent-registry data-key="retry-registry">重试加载</button></div>
+                            <div class="team-cards" id="dashRecent" role="list"></div>
+                        </section>
                         </div>
-                        <div class="dash-tasks" id="dashTasks"></div>
-                        <div class="dash-grid" id="dashStats"></div>
-                        <div class="dash-section-title">快速开始</div>
-                        <div class="dash-actions">
-                            <button class="btn btn-primary" id="dashContinue" hidden>继续最近会话</button>
-                            <button class="suggestion-chip" id="dashPickAgent">
-                                <span class="sc-icon"></span>选择在线智能体
-                            </button>
-                            <button class="suggestion-chip" id="dashPalette">
-                                <span class="sc-icon"></span>⌘K 命令面板
-                            </button>
-                        </div>
-                        <div class="dash-section-title" id="dashRecentTitle">我的智能体</div>
-                        <div class="dash-recent" id="dashRecent"></div>
+                        <aside class="home-activity" aria-label="工作概况">
+                            <section class="home-activity-block" aria-labelledby="homeOngoingTitle">
+                                    <h4 class="home-section-title" id="homeOngoingTitle" tabindex="-1">进行中 <span class="home-count" id="homeOngoingCount"></span></h4>
+                                <div id="dashOngoing"></div>
+                            </section>
+                            <section class="home-activity-block" aria-labelledby="homeSessionsTitle">
+                                <h4 class="home-section-title" id="homeSessionsTitle">最近对话</h4>
+                                <div id="dashSessions"></div>
+                            </section>
+                            <section class="home-activity-block" aria-labelledby="homeGroupsTitle">
+                                <h4 class="home-section-title" id="homeGroupsTitle">协作</h4>
+                                <div id="dashGroups"></div>
+                            </section>
+                        </aside>
                     </div>
                     <div id="messages"></div>
                     <div class="typing" id="typingIndicator">
@@ -168,7 +237,7 @@
                 </div>
             </div>
 
-            <div class="input-area">
+            <div class="input-area" id="inputArea">
                 <button class="scroll-bottom-btn" id="scrollBottomBtn" title="回到底部">
                     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3v10M3.5 8.5L8 13l4.5-4.5"/></svg>
                 </button>
@@ -195,6 +264,7 @@
             </div>
 
         </main>
+        <main class="main direct-pane" id="directPane" hidden></main>
     </div>
 
     <div class="toast-container" id="toastContainer" role="status" aria-live="polite"></div>
@@ -213,7 +283,7 @@
     <div class="modal-overlay" id="groupOverlay">
         <div class="modal" style="max-width:420px" role="dialog" aria-modal="true" aria-labelledby="groupModalTitle">
             <h3 id="groupModalTitle">新建群组</h3>
-            <p style="color:var(--text-tertiary);font-size:13px;margin:4px 0 10px">勾选你的 智能体 加入群组；@管理者 可让它调度群内其他 智能体 帮你干活</p>
+            <p style="color:var(--text-tertiary);font-size:13px;margin:4px 0 10px">勾选你的智能体加入群组；@管理者 可让它调度群内其他智能体帮你干活</p>
             <input type="text" id="groupNameInput" placeholder="群组名称" style="width:100%;box-sizing:border-box;margin-bottom:10px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--text)">
             <div id="groupMemberList" style="max-height:220px;overflow-y:auto;margin-bottom:10px"></div>
             <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
@@ -221,7 +291,7 @@
                 <select id="groupManagerSelect" style="flex:1;padding:6px 8px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--text)"></select>
             </div>
             <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px">
-                <span style="font-size:13px;color:var(--text-secondary)" title="授权成员与管理者一样可调度群内其他 智能体（多级编排）">授权成员</span>
+                <span style="font-size:13px;color:var(--text-secondary)" title="授权成员与管理者一样可调度群内其他智能体（多级编排）">授权成员</span>
                 <select id="groupDelegateSelect" multiple
                     style="flex:1;min-height:56px;padding:4px 8px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--text);font-size:13px"
                     title="按住 Ctrl/Cmd 可多选；不选 = 无授权"></select>
@@ -236,8 +306,8 @@
     <div class="modal-overlay" id="workdirOverlay">
         <div class="modal" style="max-width:460px" role="dialog" aria-modal="true" aria-labelledby="workdirModalTitle">
             <h3 id="workdirModalTitle">会话工作目录</h3>
-            <p style="color:var(--text-tertiary);font-size:13px;margin:4px 0 10px">绑定后本会话的每条消息都会以 <code>metadata.workdir</code> 带给 智能体，智能体 在该目录下干活；留空则跟随 智能体 实例的启动目录</p>
-            <p id="workdirLockHint" style="display:none;color:var(--warning);font-size:13px;margin:-4px 0 10px">本会话已发出任务，目录已绑定：保存不同目录将自动创建新会话并切换过去</p>
+            <p style="color:var(--text-tertiary);font-size:13px;margin:4px 0 10px">绑定后，本会话的任务都在该目录中执行；留空则使用智能体的默认目录。</p>
+            <p id="workdirLockHint" style="display:none;color:var(--warning-text);font-size:13px;margin:-4px 0 10px">本会话已发出任务，目录已绑定：保存不同目录将自动创建新会话并切换过去</p>
             <input type="text" id="workdirInput" placeholder="/path/to/project" spellcheck="false" style="width:100%;box-sizing:border-box;margin-bottom:12px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--text);font-family:var(--mono)">
             <div class="modal-actions">
                 <button class="btn btn-ghost" id="workdirCancel">取消</button>
@@ -356,7 +426,7 @@
                 <div class="settings-section-title">账号</div>
                 <div class="settings-row">
                     <div><label>修改密码</label><div class="settings-desc">修改后其他设备的登录态将失效</div></div>
-                    <button class="btn" id="changePwdOpenBtn">修改密码…</button>
+                    <button class="btn btn-ghost" id="changePwdOpenBtn">修改密码…</button>
                 </div>
                 <div class="settings-row">
                     <div><label>退出登录</label><div class="settings-desc">清除本设备的登录态并返回登录页</div></div>
@@ -374,10 +444,10 @@
     </div>
 
     <div class="drawer-overlay" id="drawerOverlay"></div>
-    <aside class="agent-drawer" id="agentDrawer" role="dialog" aria-modal="true" aria-label="智能体 详情">
+    <aside class="agent-drawer" id="agentDrawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle" aria-hidden="true" inert>
         <div class="drawer-head">
-            <span>智能体 详情</span>
-            <button class="icon-btn" id="drawerClose" title="关闭">
+            <span id="drawerTitle">工位</span>
+            <button class="icon-btn" id="drawerClose" title="关闭" aria-label="关闭工位">
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M4 4l8 8M12 4l-8 8"/></svg>
             </button>
         </div>
@@ -410,15 +480,15 @@
                 <div class="login-brand-inner">
                     <div class="login-brand-logo"><img class="logo-svg" style="width:60px;height:60px" src="/static/logo.svg" alt=""></div>
                     <h1 class="login-brand-title">YwMatrix</h1>
-                    <p class="login-brand-tag">统一远程管理员工终端 智能体</p>
+                    <p class="login-brand-tag">连接同事与数字员工</p>
                     <ul class="login-features">
                         <li>
                             <span class="lf-icon"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M5.5 6.5L8 8.5l-2.5 2M9 11h2.5"/></svg></span>
-                            <div><div class="lf-t">多终端 智能体 远程接入</div><div class="lf-d">Windows · Linux · 麒麟，统一管控</div></div>
+                            <div><div class="lf-t">多终端智能体远程接入</div><div class="lf-d">Windows · Linux · 麒麟，统一管控</div></div>
                         </li>
                         <li>
                             <span class="lf-icon"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M8 1.8l5 1.9v4.1c0 3.1-2.2 5.2-5 6.4-2.8-1.2-5-3.3-5-6.4V3.7z"/><path d="M5.5 8.2l1.9 1.9 3.2-3.6"/></svg></span>
-                            <div><div class="lf-t">按用户隔离 + 设备密钥</div><div class="lf-d">每个员工只看到自己名下的 智能体</div></div>
+                            <div><div class="lf-t">同事与数字员工</div><div class="lf-d">数字员工全员可见，个人智能体仅本人可用</div></div>
                         </li>
                         <li>
                             <span class="lf-icon"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8h3l1.5-5 3 10 1.5-5h3.5"/></svg></span>
@@ -432,14 +502,14 @@
                 <div class="login-form-inner">
                     <div class="login-form-logo brand-mark"><img class="logo-svg" style="width:44px;height:44px" src="/static/logo.svg" alt=""></div>
                     <h2>欢迎回来</h2>
-                    <p class="login-form-sub">登录以管理你的终端 智能体</p>
+                    <p class="login-form-sub">登录后联系同事，使用数字员工和个人智能体</p>
                     <form class="login-form" onsubmit="return false">
                         <input type="text" id="nameInput" placeholder="用户名" autocomplete="username">
                         <input type="password" id="passwordInput" placeholder="密码" autocomplete="current-password">
                         <button class="btn btn-primary" id="loginBtn" type="submit">登录</button>
                         <button class="btn btn-ghost" id="oidcLoginBtn" type="button" style="display:none">使用统一认证登录</button>
                     </form>
-                    <div class="login-hint">使用管理员分配的账号登录，每个用户只能看到自己名下的 智能体 · <a href="/docs" target="_blank" style="color:var(--accent)">使用文档</a></div>
+                    <div class="login-hint">请使用组织账号登录 · <a href="/docs" target="_blank" style="color:var(--accent-text)">使用文档</a></div>
                 </div>
             </div>
         </div>
@@ -450,6 +520,6 @@
         <div style="font-size:13px;color:var(--text-tertiary)">YwMatrix 加载中…</div>
     </div>
     <style>@keyframes ywmspin{to{transform:rotate(360deg)}}</style>
-    <script type="module" src="/static/app.js?v=2026090801"></script>
+    <script type="module" src="/static/app.js?v=people-1"></script>
 </body>
 </html>

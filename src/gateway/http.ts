@@ -25,12 +25,14 @@ import { readTarEntry } from "../tar.ts";
 import { clientIp, RateLimiter } from "../ratelimit.ts";
 import { Hub, sendMsg, sendError } from "./hub.ts";
 import type { AgentConn, UserConn, PendingPair } from "./types.ts";
-import { handleUserMessage, handleAgentMessage } from "./dispatch.ts";
+import { handleUserMessage, handleAgentMessage, handleForwardedProgress } from "./dispatch.ts";
 import {
   publishProductPackage, validateProductManifest, scanProductCatalog,
   productDirPath, productPackagePath, readProductMeta,
 } from "./products.ts";
 import { hashDeviceKey } from "./agents.ts";
+import { deliverPeer, resolvePeerCredential } from "./peer-access.ts";
+import { expirePeerTasks } from "./peer-tasks.ts";
 
 // HTTP 管理员鉴权：Bearer JWT + admin 角色（产品上传/编辑/删除用）
 export async function httpAdmin(req: http.IncomingMessage, cfg: GatewayConfig, db?: Db): Promise<DbUser | null> {
@@ -236,6 +238,7 @@ export async function ssoLoginResponse(
       };
       try {
         await hub.db.createUser(candidate);
+        hub.notifyDirectoryChanged();
         user = candidate;
         logger.info(source + " user provisioned", { user_id: candidate.id, name: candidate.name, employee_id: employeeID });
       } catch (e) {
@@ -355,18 +358,28 @@ export async function createGatewayServer(cfg: GatewayConfig, staticFile: string
   let bus: Bus | undefined;
   if (cfg.redisURL !== "") {
     bus = new Bus(cfg.redisURL, cfg.instanceID, cfg.agentTimeoutMs * 2, {
-      onAgentMessage: (agentID, msg) => hub.deliverToLocalAgent(agentID, msg),
+      onPeerMessage: (agentID, identity, msg) => { deliverPeer(hub, agentID, identity, msg); },
+      onAgentMessage: (agentID, msg, sourceInstance) => hub.deliverToLocalAgent(agentID, msg, sourceInstance),
+      onTaskProgress: (agentID, value) => handleForwardedProgress(hub, agentID, value),
+      onTaskResponded: (ownerID, params) => {
+        if (hub.tasks.get(params.task_id)?.ownerID === ownerID) hub.markRespondedChunk(params.task_id, params.confirm_id ?? "", params.prompt_id ?? "", params.block_id ?? "", params.response);
+      },
+      onTaskCancel: (ownerID, params, isAdmin) => { hub.cancelTaskFamily(ownerID, params, isAdmin); },
       onUserMessage: (ownerID, msg) => {
         hub.deliverToLocalUsers(ownerID, msg);
         // 任务终结通知可能跨实例到达，顺手清理本实例的任务计时器
         if (msg.method === proto.METHOD_ADMIN_PROGRESS) {
           const p = (msg.params ?? {}) as proto.AdminProgressParams;
-          if (p.task_id && (p.done || (p.error !== undefined && p.error !== ""))) {
+          const tracked = hub.tasks.get(p.task_id);
+          if (tracked && tracked.ownerID === ownerID && tracked.agentID === p.agent_id && (p.done || (p.error !== undefined && p.error !== ""))) {
             hub.untrackTask(p.task_id);
           }
         }
       },
-      onPendingResponse: (reqID, msg) => { hub.deliverToLocalPending(reqID, msg); },
+      onPendingResponse: (reqID, msg) => {
+        if (msg.error) hub.cleanupRejectedTask(reqID, msg.error.message ?? "task rejected");
+        hub.deliverToLocalPending(reqID, msg);
+      },
       onAgentsChanged: () => hub.broadcastAgentList(),
       onKick: (userID, deviceKeyID, reason) => hub.kickLocal(userID, deviceKeyID, reason),
       onConnectorSync: (connectorID, msg) => hub.deliverToLocalConnector(connectorID, msg),
@@ -997,10 +1010,12 @@ export async function createGatewayServer(cfg: GatewayConfig, staticFile: string
 
     // query 凭证与首帧凭证共用的解析逻辑
     const resolveCreds = async (t: string, k: string): Promise<
-      { userID: string; deviceKeyID?: string; isAdmin: boolean } | undefined
+      { userID: string; deviceKeyID?: string; boundConnectorID?: string; peerIdentity?: string; profile?: proto.BoundAgentProfile; isAdmin: boolean } | undefined
     > => {
       let userID = "";
       let deviceKeyID: string | undefined;
+      let boundConnectorID: string | undefined;
+      let peerIdentity: string | undefined;
       if (t !== "") {
         const claims = verifyJwt(t, cfg.jwtSecret);
         if (!claims) return undefined;
@@ -1012,6 +1027,15 @@ export async function createGatewayServer(cfg: GatewayConfig, staticFile: string
         if (!key || key.disabled === 1) return undefined;
         userID = key.owner_id;
         deviceKeyID = key.id;
+        boundConnectorID = key.connector_id ?? undefined;
+        peerIdentity = key.agent_identity ?? undefined;
+        if (peerIdentity) {
+          // A scoped key can discover its own registration, never the account
+          // or any other entry in the brand catalog.
+          const profile = await resolvePeerCredential(hub.db, key.id, peerIdentity, userID);
+          if (!profile) return undefined;
+          return { userID, deviceKeyID, peerIdentity, profile, isAdmin: false };
+        }
       } else {
         return undefined;
       }
@@ -1019,13 +1043,13 @@ export async function createGatewayServer(cfg: GatewayConfig, staticFile: string
       if (hub.db) {
         const u = await hub.db.getUserById(userID).catch(() => undefined);
         if (!u || u.disabled === 1) return undefined;
-        return { userID, deviceKeyID, isAdmin: u.role === "admin" };
+        return { userID, deviceKeyID, boundConnectorID, peerIdentity, isAdmin: u.role === "admin" };
       }
       return { userID, deviceKeyID, isAdmin: false };
     };
 
     // 认证通过后建立连接（query 路径与首帧路径共用）
-    const establish = (ws: WebSocket, userID: string, deviceKeyID: string | undefined, isAdmin: boolean): void => {
+    const establish = (ws: WebSocket, userID: string, deviceKeyID: string | undefined, isAdmin: boolean, boundConnectorID?: string, peerIdentity?: string): void => {
       const ip = clientIp(req.headers, req.socket.remoteAddress, cfg.trustProxy);
       if (url.pathname === "/ws/agent") {
         const agent: AgentConn = {
@@ -1038,6 +1062,8 @@ export async function createGatewayServer(cfg: GatewayConfig, staticFile: string
           lastHeartbeat: Date.now(),
           alive: true,
           deviceKeyID,
+          boundConnectorID,
+          peerIdentity,
           ip,
           pairing: false,
         };
@@ -1147,8 +1173,10 @@ export async function createGatewayServer(cfg: GatewayConfig, staticFile: string
             if (identity.deviceKeyID !== undefined && hub.db) {
               hub.db.touchDeviceKeyUsed(identity.deviceKeyID).catch(() => {});
             }
-            sendMsg(ws, proto.newResponse(msg.id ?? "", { status: "ok" }));
-            establish(ws, identity.userID, identity.deviceKeyID, identity.isAdmin);
+            sendMsg(ws, proto.newResponse(msg.id ?? "", {
+              status: "ok", ...identity.profile,
+            } satisfies proto.AuthResult));
+            establish(ws, identity.userID, identity.deviceKeyID, identity.isAdmin, identity.boundConnectorID, identity.peerIdentity);
           }).catch(() => ws.close(4001, "auth failed"));
         });
         ws.on("error", () => ws.close());
@@ -1167,10 +1195,21 @@ export async function createGatewayServer(cfg: GatewayConfig, staticFile: string
         hub.db.touchDeviceKeyUsed(identity.deviceKeyID).catch(() => {});
       }
       wss.handleUpgrade(req, socket, head, (ws) => {
-        establish(ws, identity.userID, identity.deviceKeyID, identity.isAdmin);
+        establish(ws, identity.userID, identity.deviceKeyID, identity.isAdmin, identity.boundConnectorID, identity.peerIdentity);
       });
     })().catch(() => socket.destroy());
   });
 
+  if (db) {
+    let busy = false;
+    const timer = setInterval(() => {
+      if (busy || hub.draining) return;
+      busy = true;
+      void expirePeerTasks(hub, db).catch(() => logger.warn("peer task maintenance failed"))
+        .finally(() => { busy = false; });
+    }, 1000);
+    timer.unref();
+    server.once("close", () => clearInterval(timer));
+  }
   return { server, hub, wss, bus };
 }

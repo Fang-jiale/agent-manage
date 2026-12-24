@@ -3,6 +3,7 @@ import path from "node:path";
 import readline from "node:readline";
 import * as proto from "../protocol.ts";
 import { AsyncQueue, type LocalAgentAdapter, type LocalAgentEvent } from "./types.ts";
+import { initializationTimeoutMs } from "./initialization.ts";
 
 interface PendingLine {
   resolve: (line: string | undefined) => void;
@@ -117,11 +118,11 @@ export class StdioAdapter implements LocalAgentAdapter {
     proc.stdin?.on("error", () => { /* 关闭由 onExit 兜底 */ });
     proc.stdout?.on("error", () => { /* 同上 */ });
 
-    await adapter.handshake(agentID);
-
-    // Try to read the lifecycle.register notification that the agent should
-    // send shortly after initialization. Non-fatal if it doesn't arrive.
-    await adapter.readInitialRegister(5000);
+    try {
+      await adapter.handshake(agentID);
+      // Registration is optional, but waiting for it is bounded too.
+      await adapter.readInitialRegister(5000);
+    } catch (error) { adapter.close(); throw error; }
 
     // Start the main event loop.
     void adapter.run();
@@ -179,6 +180,7 @@ export class StdioAdapter implements LocalAgentAdapter {
   }
 
   private async handshake(agentID?: string): Promise<void> {
+    const deadline = Date.now() + initializationTimeoutMs();
     this.writeMessage(proto.newRequest("init-1", proto.METHOD_LIFECYCLE_INITIALIZE, {
       protocolVersion: "1.0.0",
       capabilities: {
@@ -193,7 +195,9 @@ export class StdioAdapter implements LocalAgentAdapter {
     } satisfies proto.InitializeParams));
 
     for (;;) {
-      const line = await this.readLine(10_000);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error("no response to lifecycle.initialize");
+      const line = await this.readLine(remaining);
       if (line === undefined) throw new Error("no response to lifecycle.initialize");
       const trimmed = line.trim();
       if (trimmed === "") continue;

@@ -14,6 +14,7 @@ import http from "node:http";
 import { fileURLToPath } from "node:url";
 import type { AddressInfo } from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
+import { createRequire } from "node:module";
 import WebSocket from "ws";
 import * as proto from "../src/protocol.ts";
 import { createGatewayServer, type GatewayConfig } from "../src/gateway.ts";
@@ -28,7 +29,8 @@ const JWT_SECRET = "dsh-e2e-secret";
 const DB_URL = process.env.AGENT_MANAGE_TEST_DATABASE_URL
   ?? "mysql://ywmatrix:ywmatrix_dev@localhost:3306/ywmatrix";
 const OWNER = "u-dsh-e2e";
-const DSH_ROOT = process.env.DSH_ROOT ?? "/Users/fangjiale/project/deepseek harness/deepseek-harness";
+const DSH_ROOT = process.env.DSH_ROOT
+  ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "deepseek harness", "deepseek-harness");
 
 function jwtFor(sub: string): string {
   return signJwt({ sub, name: sub }, JWT_SECRET, 60_000);
@@ -148,29 +150,70 @@ async function startMockLLM(w1: string, w2: string): Promise<{ server: http.Serv
   return { server, bodies, port };
 }
 
+const clientDiagnostics = new WeakMap<ChildProcess, { label: string; output: string; error?: string }>();
+
+function dshFixtureProblem(bin: string): string | undefined {
+  try {
+    const bootEntry = createRequire(bin).resolve("@deepseek-ai/dsh-app-boot");
+    // The built bin can exist while the neighboring workspace's third-party
+    // dependencies have not been installed. Do not turn that into a 90s wait.
+    createRequire(bootEntry).resolve("js-yaml");
+  } catch (error) {
+    const e = error as NodeJS.ErrnoException;
+    if (e.code === "MODULE_NOT_FOUND" || e.code === "ERR_MODULE_NOT_FOUND") return e.message;
+    throw error;
+  }
+}
+
 function spawnClient(args: string[], env: Record<string, string>, cwd: string): ChildProcess {
   const clientEntry = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "client.ts");
-  const p = spawn(process.execPath, [clientEntry, ...args], {
+  const p = spawn(process.execPath, [clientEntry, ...args,
+    "--config", path.join(cwd, "connector.json"), "--products-dir", path.join(cwd, "products")], {
     cwd,
-    env: { ...process.env, ...env },
+    env: { ...process.env, AGENT_MANAGE_DEVICE_KEY: "", AGENT_MANAGE_PAIR_CODE: "",
+      AGENT_MANAGE_CONNECTOR_ID: "", ...env },
     stdio: ["pipe", "pipe", "pipe"],
   });
-  p.stderr?.on("data", () => { /* 测试自身断言失败面已足够定位 */ });
+  const diagnostics = { label: args[args.indexOf("--agent-id") + 1] || path.basename(cwd), output: "", error: undefined as string | undefined };
+  clientDiagnostics.set(p, diagnostics);
+  const capture = (chunk: Buffer): void => { diagnostics.output = (diagnostics.output + chunk.toString()).slice(-16_384); };
+  p.stdout?.on("data", capture);
+  p.stderr?.on("data", capture);
+  p.on("error", error => { diagnostics.error = error.message; });
   return p;
 }
 
-async function waitFor(fn: () => Promise<boolean>, timeoutMs = 30_000, what = "condition"): Promise<void> {
+function assertClientsRunning(procs: ChildProcess[]): void {
+  for (const p of procs) {
+    const diagnostics = clientDiagnostics.get(p)!;
+    if (diagnostics.error || p.exitCode !== null || p.signalCode !== null) {
+      throw Error(`AgentClient ${diagnostics.label} exited before readiness (code=${p.exitCode}, signal=${p.signalCode})` +
+        `\n${diagnostics.error || ""}\n${diagnostics.output}`);
+    }
+  }
+}
+
+async function waitFor(fn: () => Promise<boolean>, timeoutMs = 30_000, what = "condition", assertHealthy?: () => void): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
+    assertHealthy?.();
     if (await fn()) return;
+    assertHealthy?.();
     await new Promise((r) => setTimeout(r, 200));
   }
   throw new Error(`waitFor timeout: ${what}`);
 }
 
 test("dsh manager delegates to group workers end-to-end", async (t) => {
-  if (!fs.existsSync(path.join(DSH_ROOT, "packages/examples/local-agent-demo/lib/bin.js"))) {
+  const dshBin = path.join(DSH_ROOT, "packages/examples/local-agent-demo/lib/bin.js");
+  const dshCfg = path.join(DSH_ROOT, "packages/examples/local-agent/cordis.orchestration.yml");
+  if (!fs.existsSync(dshBin) || !fs.existsSync(dshCfg)) {
     t.skip(`dsh 仓库不可用（${DSH_ROOT}），跳过 dsh E2E`);
+    return;
+  }
+  const dependencyProblem = dshFixtureProblem(dshBin);
+  if (dependencyProblem) {
+    t.skip(`外部 dsh fixture 依赖未就绪，跳过 dsh E2E：${dependencyProblem}`);
     return;
   }
   const db = new Db(DB_URL);
@@ -205,8 +248,6 @@ test("dsh manager delegates to group workers end-to-end", async (t) => {
     await db.deleteAgentsByOwner(OWNER).catch(() => {});
 
     // 三个 AgentClient：dsh 管理者 + 两个假 worker
-    const dshBin = path.join(DSH_ROOT, "packages/examples/local-agent-demo/lib/bin.js");
-    const dshCfg = path.join(DSH_ROOT, "packages/examples/local-agent/cordis.orchestration.yml");
     const mgrDir = path.join(workdir, "mgr");
     fs.mkdirSync(mgrDir, { recursive: true });
     procs.push(spawnClient(
@@ -217,6 +258,9 @@ test("dsh manager delegates to group workers end-to-end", async (t) => {
         DEEPSEEK_BASE_URL: `http://127.0.0.1:${llm!.port}/v1`,
         DEEPSEEK_API_KEY: "sk-e2e",
         DSH_TELEMETRY_DISABLED: "1",
+        // dsh-home-paths resolves DSH_HOME before ~/.dsh; settings-file and
+        // credential/profile loading all use that home. Keep real accounts out.
+        DSH_HOME: path.join(mgrDir, ".dsh"),
         DSH_LOCAL_AGENT_SESSIONS_ROOT: path.join(mgrDir, ".sessions"),
         AGENT_MANAGE_LOG_LEVEL: "error",
       },
@@ -242,7 +286,7 @@ test("dsh manager delegates to group workers end-to-end", async (t) => {
     await waitFor(async () => {
       const res = (await rpc<{ agents: Array<{ id: string; online: boolean }> }>(userConn, "al", proto.METHOD_AGENT_LIST, { limit: 100 })) ;
       return [mgr, w1, w2].every((id) => res.agents?.some((a) => a.id === id && a.online));
-    }, 90_000, "三个 agent 上线");
+    }, 90_000, "三个 agent 上线", () => assertClientsRunning(procs));
 
     groupID = (await rpc<proto.GroupCreateResult>(userConn, "gc", proto.METHOD_GROUP_CREATE, {
       name: "dsh-e2e", agent_ids: [mgr, w1, w2], manager_agent_id: mgr,
@@ -258,7 +302,7 @@ test("dsh manager delegates to group workers end-to-end", async (t) => {
     await userConn.next();
 
     // 探针：dsh 应发起首个 LLM 调用（否则断在 gateway→client→dsh 段）
-    await waitFor(async () => (llm?.bodies.length ?? 0) >= 1, 45_000, "管理者首个 LLM 调用");
+    await waitFor(async () => (llm?.bodies.length ?? 0) >= 1, 45_000, "管理者首个 LLM 调用", () => assertClientsRunning(procs));
 
     // ① 两个 worker 的子任务进度带 parent_task_id 回到用户
     // 管理者自己的思考/文本 chunk 会先到：持续收帧直到两个 worker 的归因帧都出现

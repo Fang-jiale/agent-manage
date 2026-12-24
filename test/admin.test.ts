@@ -96,6 +96,13 @@ class Conn {
     }
   }
 
+  async response(id: string): Promise<proto.Message> {
+    for (;;) {
+      const message = await this.next();
+      if (message.id === id) return message;
+    }
+  }
+
   next(method?: string, timeoutMs = 5000): Promise<proto.Message> {
     const idx = this.buffer.findIndex((m) => method === undefined || m.method === method);
     if (idx !== -1) {
@@ -159,13 +166,15 @@ async function setup(t: import("node:test").TestContext): Promise<Fixture | unde
   const savedBrands = await db.listBrands();
   for (const b of savedBrands) await db.deleteBrand(b.id).catch(() => {});
 
-  const { server } = await createGatewayServer(testConfig(), STATIC_FILE, db);
+  const { server, hub } = await createGatewayServer(testConfig(), STATIC_FILE, db);
   await new Promise<void>((resolve) => server.listen(0, resolve));
   const port = (server.address() as AddressInfo).port;
   return {
     base: `ws://localhost:${port}`,
     db, adminID, aliceID, bobID,
     close: async () => {
+      hub.shutdown();
+      await hub.waitForAllSessionWrites();
       await new Promise<void>((resolve) => {
         server.closeAllConnections();
         server.close(() => resolve());
@@ -258,7 +267,7 @@ test("admin sees all agents; non-admin rejected from admin RPCs", async (t) => {
   }
 });
 
-test("cross-user task.create by admin delivers progress to admin", async (t) => {
+test("the admin console can inventory a private device but only its owner can chat and receive progress", async (t) => {
   const fx = await setup(t);
   if (!fx) return;
   const conns: Conn[] = [];
@@ -272,11 +281,18 @@ test("cross-user task.create by admin delivers progress to admin", async (t) => 
     await adminConn.next(proto.METHOD_ADMIN_AGENT_LIST);
 
     const taskID = `task-${crypto.randomUUID()}`;
-    adminConn.send(proto.newRequest("req-1", proto.METHOD_TASK_CREATE, {
+    const denied = await adminConn.rpc("foreign", proto.METHOD_TASK_CREATE, {
+      agent_id: "agent-x", task_id: taskID, type: "chat", content: "not the owner",
+    } satisfies proto.TaskCreateParams);
+    assert.equal(denied.error?.code, proto.ERR_UNAUTHORIZED);
+    const owner = await Conn.dial(`${fx.base}/ws/admin?token=${jwtFor(fx.aliceID)}`);
+    conns.push(owner);
+    await owner.next(proto.METHOD_ADMIN_AGENT_LIST);
+    owner.send(proto.newRequest("req-1", proto.METHOD_TASK_CREATE, {
       agent_id: "agent-x",
       task_id: taskID,
       type: "chat",
-      content: "hi from admin",
+      content: "hi from owner",
     } satisfies proto.TaskCreateParams));
 
     const chatReq = await agentConn.next(proto.METHOD_AGENT_CHAT);
@@ -284,7 +300,7 @@ test("cross-user task.create by admin delivers progress to admin", async (t) => 
     agentConn.send(proto.newResponse("req-1", {
       status: "accepted", task_id: taskID,
     } satisfies proto.TaskAcceptResult));
-    const acceptResp = await adminConn.next();
+    const acceptResp = await owner.response("req-1");
     assert.equal(acceptResp.id, "req-1");
 
     agentConn.send(proto.newNotification(proto.METHOD_PROGRESS, {
@@ -299,11 +315,11 @@ test("cross-user task.create by admin delivers progress to admin", async (t) => 
       },
     } satisfies proto.ProgressParams));
 
-    // admin（任务发起者，非 agent 属主）也能收到进度
-    const progress = await adminConn.next(proto.METHOD_ADMIN_PROGRESS);
+    const progress = await owner.next(proto.METHOD_ADMIN_PROGRESS);
     const p = proto.decodeParams<proto.AdminProgressParams>(progress);
     assert.equal(p.task_id, taskID);
     assert.equal(p.done, true);
+    await assert.rejects(adminConn.next(proto.METHOD_ADMIN_PROGRESS, 150), /timeout/);
   } finally {
     for (const c of conns) c.close();
     await fx.close();

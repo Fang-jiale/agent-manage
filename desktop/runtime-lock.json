@@ -6,30 +6,49 @@
     "root": "node-v18.20.2-win-x64",
     "binary": "node.exe",
     "sha256": "fb3bbf30ce6c8e779c567588bc469a3e5548bdf47de90c93b7b670214c934830",
-    "provenance": "Community Win7 backport; hash recorded from GitHub release download, not a publisher signature"
+    "provenance": "Community Win7 backport; hash recorded from GitHub release download, not a publisher signature",
+    "blockedForRelease": true,
+    "securityStatus": "legacy-unpatched",
+    "securityNote": "CVE-2026-111497: no verified patched Win7 runtime is available from the configured supplier; excluded from new security releases."
   },
   "win-x64": {
-    "version": "22.23.2",
-    "url": "https://nodejs.org/dist/v22.23.2/node-v22.23.2-win-x64.zip",
-    "archive": "node-v22.23.2-win-x64.zip", "root": "node-v22.23.2-win-x64", "binary": "node.exe",
-    "sha256": "1177b4137ba5adaa56354ae40f1080c7450e8ae09cecb47da459d1c52ac99f97"
+    "version": "22.23.4",
+    "url": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-win-x64.zip",
+    "archive": "node-v22.23.4-win-x64.zip",
+    "root": "node-v22.23.4-win-x64",
+    "binary": "node.exe",
+    "sha256": "cbc74b5e0982c9dbb41525fd8fb5dcd32fbee237863f7829072f4639a1ce5f20",
+    "securityStatus": "patched",
+    "securityAdvisory": "CVE-2026-111497"
   },
   "linux-arm64": {
-    "version": "22.23.2",
-    "url": "https://nodejs.org/dist/v22.23.2/node-v22.23.2-linux-arm64.tar.gz",
-    "archive": "node-v22.23.2-linux-arm64.tar.gz", "root": "node-v22.23.2-linux-arm64", "binary": "bin/node",
-    "sha256": "013b59cfd2819703a6f4a14ab891fc46fc2a4e3f5bcd92de3fb4929b43e35b30"
+    "version": "22.23.4",
+    "url": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-arm64.tar.gz",
+    "archive": "node-v22.23.4-linux-arm64.tar.gz",
+    "root": "node-v22.23.4-linux-arm64",
+    "binary": "bin/node",
+    "sha256": "f7a1e486dbc8b286847815b477d4fb5e9fb963ed4489c3e1588853d685f589f9",
+    "securityStatus": "patched",
+    "securityAdvisory": "CVE-2026-111497"
   },
   "linux-x64-web": {
-    "version": "22.23.2",
-    "url": "https://nodejs.org/dist/v22.23.2/node-v22.23.2-linux-x64.tar.gz",
-    "archive": "node-v22.23.2-linux-x64.tar.gz", "root": "node-v22.23.2-linux-x64", "binary": "bin/node",
-    "sha256": "b294a556e639d64338823920e5866c21c02741742d2e1529ee1a225c1ec9252a"
+    "version": "22.23.4",
+    "url": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.gz",
+    "archive": "node-v22.23.4-linux-x64.tar.gz",
+    "root": "node-v22.23.4-linux-x64",
+    "binary": "bin/node",
+    "sha256": "b8492284c76a54baf58d61668dd0e41ee0fc98adabf9503d30f05d08f55b4406",
+    "securityStatus": "patched",
+    "securityAdvisory": "CVE-2026-111497"
   },
   "mac-arm64": {
-    "version": "22.23.2",
-    "url": "https://nodejs.org/dist/v22.23.2/node-v22.23.2-darwin-arm64.tar.gz",
-    "archive": "node-v22.23.2-darwin-arm64.tar.gz", "root": "node-v22.23.2-darwin-arm64", "binary": "bin/node",
-    "sha256": "61130f394c1630d211dd50aecc4353d379480f36d3ac913cd85dbba1aed585c6"
+    "version": "22.23.4",
+    "url": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-darwin-arm64.tar.gz",
+    "archive": "node-v22.23.4-darwin-arm64.tar.gz",
+    "root": "node-v22.23.4-darwin-arm64",
+    "binary": "bin/node",
+    "sha256": "c9e1dbc748b33ed2d14f42445191ecaf14c56259c7a9a26d0042c49ec2b66428",
+    "securityStatus": "patched",
+    "securityAdvisory": "CVE-2026-111497"
   }
 }

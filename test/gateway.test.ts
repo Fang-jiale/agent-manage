@@ -68,6 +68,10 @@ test("platform product variants and desktop downloads preserve the legacy catalo
   await fs.mkdir(releasesDir);
   await fs.writeFile(path.join(releasesDir, "setup.exe"), payload);
   await fs.writeFile(path.join(releasesDir, "index.json"), JSON.stringify({ releases: [{ file: "setup.exe", label: "Test client", version: "1.1.0", size: payload.length, sha256, tested: false, target: "win7-x64" }] }));
+  const index = JSON.parse(await fs.readFile(path.join(releasesDir, "index.json"), "utf8"));
+  await fs.writeFile(path.join(releasesDir, "portable.zip"), payload);
+  index.releases.push({ ...index.releases[0], file: "portable.zip", target: "win-x64-portable" });
+  await fs.writeFile(path.join(releasesDir, "index.json"), JSON.stringify(index));
   const srv = await startGateway(testConfig({ productsDir }));
   const base = srv.base.replace(/^ws/, "http");
   try {
@@ -82,7 +86,9 @@ test("platform product variants and desktop downloads preserve the legacy catalo
     assert.equal((await fetch(base + "/products/sample/1.0.0/download?artifact=..%2Fescape")).status, 404);
     assert.equal((await fetch(base + "/clients")).status, 200);
     const catalog = await (await fetch(base + "/clients/catalog")).json() as { releases: unknown[] };
-    assert.equal(catalog.releases.length, 1);
+    assert.equal(catalog.releases.length, 2);
+    assert.equal((await fetch(base + "/clients/files/portable.zip")).status, 200);
+    assert.equal((await fetch(base + "/clients/files/unlisted.zip")).status, 404);
     assert.equal((await fetch(base + "/clients/files/setup.exe")).status, 200);
     assert.equal((await fetch(base + "/clients/files/other.exe")).status, 404);
   } finally {

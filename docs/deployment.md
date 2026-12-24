@@ -160,7 +160,9 @@ server {
 
 ## 4. 终端 Client 部署
 
-> **认证方式**：下文示例用 `-token`（用户 JWT，会过期）。长期运行的终端推荐改用 `-key <设备密钥>`：管理员在 `http://网关/admin` 的「设备密钥」页创建（明文只显示一次），密钥不过期、可随时吊销，与 `-token` 二选一。
+> **AgentClient 接入**　新终端推荐配对。申请获批后客户端保存绑定连接器的设备凭证，可在控制台「接入凭证 → 设备凭证」（`/admin#keys`）查看和吊销。下文 `-agent-id` 配合 `-token` 的单实例示例适用于品牌目录为空的旧接入，用户 JWT 会过期。旧版未绑定实例或连接器的密钥显示为「通用密钥（兼容）」。
+>
+> **自研 Agent 直连**　在「接入凭证 → 智能体凭证」签发实例专属密钥。1.1.6 示例程序只需 `YWM_GATEWAY` 和 `YWM_DEVICE_KEY`。内网 HTTP 服务用 `ws://<实际主机>:端口/ws/agent`，启用 HTTPS 时用 `wss://`。配置步骤见 [Agent 接入指南](agent-access.md)。
 
 ### 4.1 Windows 部署
 
@@ -383,19 +385,19 @@ data: {"jsonrpc":"2.0","method":"stream.chunk","params":{"task_id":"...","type":
 | `-adapter` | 本地 Agent 适配器类型：`http` 或 `stdio`（connector 模式下实例的启动命令由品牌 `launch_cmd` 下发，此项仅作兜底） | `http` |
 | `-local-agent` | 本地 Agent HTTP 地址或命令路径（connector 模式下仅作品牌未配 `launch_cmd` 时的兜底） | `http://localhost:9001` |
 | `-token` | 用户 JWT（通过 `node src/login.ts` 获取），随网关 `-jwt-ttl` 过期 | 无（与 `-key` 二选一） |
-| `-key` | 设备密钥（`amk_` 前缀），不过期、可吊销；也可用配置文件 | 无（与 `-token` 二选一） |
+| `-key` | `amk_` 密钥，环境变量为 `AGENT_MANAGE_DEVICE_KEY`。设备凭证绑定对应的 `-connector-id`，推荐直接使用客户端保存的配置。旧接入可沿用通用密钥 | 无（与 `-token` 二选一） |
 | `-connector-id` | connector 模式标识（通常用主机名）。设置后 client 只起服务不带 agent 身份，agent 实例在管理后台「Agent 管理 → 注册 Agent」分配（选 connector + 品牌） | 空（单 agent 模式） |
-| `-pair` | 配对码（管理后台「设备密钥」页生成）。凭码发起接入，管理员批准后密钥自动写入配置文件 | 空 |
+| `-pair` | 控制台「接入新设备」生成的一次性配对码，申请获批后自动将设备凭证写入配置文件 | 空 |
 | `-config` | connector 配置文件路径（JSON：`{gateway, connector_id, key, overrides}`） | `~/.agent-manage/connector.json` |
 | `-ui-addr` | 本机管理页监听地址（绑回环不鉴权），`off` 关闭 | `127.0.0.1:9321` |
 | `-log-level` | 日志级别 | `info` |
 | `-task-timeout` | 任务超时 | `30m` |
 
-**connector 零配置接入**（推荐）：管理后台生成配对码 → 目标机器执行 `node src/client.ts -pair <码> -gateway ws://网关/ws/agent` → 管理员在后台「待接入」批准 → 凭证自动写入 `~/.agent-manage/connector.json`。之后 `node src/client.ts` 零参数启动即可。该 connector 及其全部 agent 归属于配对码的生成用户。
+**连接器配对**　在控制台生成配对码，在目标机器执行 `node src/client.ts -pair <码> -gateway ws://网关/ws/agent`。管理员在「待接入」批准，或由已开通自动接入的账号自动获批。客户端将设备凭证保存到 `~/.agent-manage/connector.json`，之后用同一系统账号运行 `node src/client.ts` 即可。连接器及其托管实例归属于配对码指定的账号。
 
 **本机管理页**：client 启动即在 `127.0.0.1:9321` 提供管理页——未配置时页面上直接完成配对接入；已接入后可查看本机托管的 agent、按品牌添加/移除实例、为单个实例设置本机覆盖（写入配置文件 `overrides`，支持字符串=stdio 命令或对象 `{conn_type, target}`；优先级：本机覆盖 > 品牌 `conn_type`/`launch_cmd`/`endpoint` > `-local-agent`）。品牌连接方式：`stdio`（命令拉起子进程）、`http`（HTTP+SSE 服务地址）、`ws`（WebSocket 服务地址）。
 
-> **品牌治理与审批**：管理后台「品牌管理」创建了品牌后，网关进入治理模式——注册必须带合法 `brand_id`（connector 模式由页面分配自动携带），client 主动注册的 agent 进入「待审批」，admin 批准后可用。品牌目录为空时维持旧的自由注册行为。详见 `docs/protocol.md` §10.4。
+> **品牌治理与审批**　品牌目录非空时，实例必须关联启用的品牌。连接器仍按分配清单提交实例和品牌 ID。直连新实例在签发智能体凭证时选定品牌，已有品牌的实例沿用原品牌。新建直连实例默认待审批，开通自动接入的账号可自动获批。登录用户可在 `/ws/admin` 调用 `brand.list` 查看完整目录，`/ws/agent` 上仅已报到的连接器可查询启用品牌。1.1.6 的智能体凭证通过 `auth` 获取本实例信息。直连程序仍须发送 `system.register`，可省略实例和品牌 ID，显式传值须匹配绑定关系。详见 [通信协议](protocol.md) 第 10.4 节。
 
 ### local-agent
 

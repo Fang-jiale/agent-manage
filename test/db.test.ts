@@ -126,7 +126,9 @@ test("agents registry roundtrip", async (t) => {
   if (!db) return;
   const owner = "test-" + crypto.randomUUID();
   const agentID = "test-agent-" + crypto.randomUUID();
+  const owner2 = "test-" + crypto.randomUUID();
   try {
+    for (const id of [owner, owner2]) await db.createUser({ id, name:id, password_hash:"unused" });
     await db.upsertAgent({
       id: agentID, owner_id: owner, name: "A1",
       platform: JSON.stringify({ os: "darwin" }),
@@ -153,12 +155,13 @@ test("agents registry roundtrip", async (t) => {
 
     assert.ok((await db.countAgents()) >= 1);
 
-    const owner2 = "test-" + crypto.randomUUID();
     assert.equal(await db.reassignAgent(agentID, owner2), true);
     page = await db.listAgentsPaged({ ownerID: owner2, limit: 10, offset: 0 });
     assert.equal(page.total, 1);
     assert.equal(await db.reassignAgent("nonexistent", owner2), false);
   } finally {
+    await db.deleteUser(owner2);
+    await db.deleteUser(owner);
     await db.close();
   }
 });
@@ -170,6 +173,7 @@ test("device keys roundtrip", async (t) => {
   const keyID = crypto.randomUUID();
   const hash = crypto.randomBytes(32).toString("hex");
   try {
+    await db.createUser({ id:owner, name:owner, password_hash:"unused" });
     await db.createDeviceKey({ id: keyID, owner_id: owner, name: "laptop", key_hash: hash });
 
     const byHash = await db.getDeviceKeyByHash(hash);
@@ -190,6 +194,7 @@ test("device keys roundtrip", async (t) => {
 
     assert.equal((await db.listDeviceKeys("other")).length, 0);
   } finally {
+    await db.deleteUser(owner);
     await db.close();
   }
 });

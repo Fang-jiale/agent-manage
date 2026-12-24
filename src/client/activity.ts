@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { logger } from "../util.ts";
 
 export interface ClientActivity {
   id: string;
@@ -15,6 +16,7 @@ export interface ClientActivity {
 export class ActivityStore {
   private items: ClientActivity[] = [];
   private filename: string;
+  persistenceError?: string;
   constructor(filename: string) {
     this.filename = filename;
     try {
@@ -41,9 +43,16 @@ export class ActivityStore {
     this.save();
   }
   private save(): void {
-    fs.mkdirSync(path.dirname(this.filename), { recursive: true });
-    const staging = this.filename + ".tmp";
-    fs.writeFileSync(staging, JSON.stringify(this.items), { mode: 0o600 });
-    fs.renameSync(staging, this.filename);
+    try {
+      fs.mkdirSync(path.dirname(this.filename), { recursive: true });
+      const staging = this.filename + ".tmp";
+      fs.writeFileSync(staging, JSON.stringify(this.items), { mode: 0o600 });
+      fs.renameSync(staging, this.filename);
+      this.persistenceError = undefined;
+    } catch (error) {
+      // Keep live stages available even when the disk is full/unwritable.
+      this.persistenceError = error instanceof Error ? error.message : String(error);
+      logger.warn("activity history could not be persisted", { error: this.persistenceError });
+    }
   }
 }

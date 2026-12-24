@@ -7,13 +7,28 @@ import { build } from 'esbuild';
 import { createRequire } from 'node:module';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const appVersion = JSON.parse(fs.readFileSync(path.join(root, 'desktop/package.json'), 'utf8')).version;
+const desktopPackage = JSON.parse(fs.readFileSync(path.join(root, 'desktop/package.json'), 'utf8'));
+const appVersion = desktopPackage.version;
 const target = process.argv[2];
 const prepareOnly = process.argv.includes('--prepare-only');
 const archiveFlags = process.platform === 'darwin' ? ['--no-xattrs'] : [];
 const runtimes = JSON.parse(fs.readFileSync(path.join(root, 'desktop/runtime-lock.json'), 'utf8'));
 if (!runtimes[target]) throw Error('Target required: ' + Object.keys(runtimes).join(', '));
 const runtime = runtimes[target];
+if (runtime.blockedForRelease) throw Error(`Runtime for ${target} is blocked: ${runtime.securityNote || 'a verified security update is required'}`);
+const minimum = { 22: [22, 23, 4], 24: [24, 22, 1], 26: [26, 12, 1] };
+const parts = runtime.version.split('.').map(Number);
+const floor = minimum[parts[0]];
+if (!floor || parts.some((value, index) => !Number.isInteger(value) || value < 0) ||
+    parts.length !== 3 || parts[1] < floor[1] || (parts[1] === floor[1] && parts[2] < floor[2])) {
+  throw Error(`Unpatched or unsupported Node runtime ${runtime.version}; refresh runtime-lock.json using the official security release checksums`);
+}
+if (!prepareOnly && target !== 'linux-x64-web') {
+  const shell = desktopPackage.runtimeSecurity?.electron;
+  if (shell?.status !== 'patched' || shell.approvedVersion !== desktopPackage.devDependencies.electron) {
+    throw Error('Desktop installer release blocked: a stable patched Electron shell has not been verified. Use --prepare-only for the patched client core, or build linux-x64-web.');
+  }
+}
 const cache = path.join(root, 'dist/desktop-runtime');
 const core = path.join(root, 'dist/desktop-resources', target, 'core');
 fs.mkdirSync(cache, { recursive: true });
@@ -48,6 +63,7 @@ fs.chmodSync(runtimeStaging, 0o755);
 fs.renameSync(runtimeStaging, runtimeBinary);
 fs.copyFileSync(path.join(extraction, runtime.root, 'LICENSE'), path.join(core, 'runtime', 'LICENSE'));
 fs.writeFileSync(path.join(core, 'runtime', 'SOURCE.json'), JSON.stringify(runtime, null, 2));
+fs.rmSync(extraction, { recursive: true, force: true });
 await build({ entryPoints: [path.join(root, 'src/client.ts')], bundle: true, platform: 'node', format: 'esm', target: 'node18', outfile: path.join(core, 'client.mjs'),
   banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" } });
 fs.copyFileSync(path.join(root, 'desktop/worker.mjs'), path.join(core, 'worker.mjs'));
@@ -66,7 +82,7 @@ if (target === 'linux-x64-web') {
   const config = require('../desktop/electron-builder.cjs');
   config.directories.output = output;
   config.extraResources = [{ from: core, to: 'core' }];
-  config.electronVersion = target === 'win7-x64' ? '22.3.27' : '44.4.3';
+  config.electronVersion = desktopPackage.devDependencies.electron;
   if (target === 'win7-x64') config.nsis.artifactName = 'YwMatrix-Setup-${version}-win7-${arch}.exe';
   const platform = target.startsWith('win') ? Platform.WINDOWS : target.startsWith('mac') ? Platform.MAC : Platform.LINUX;
   const arch = target.endsWith('arm64') ? Arch.arm64 : Arch.x64;
@@ -83,5 +99,8 @@ if (target === 'linux-x64-web') {
 const artifacts = fs.readdirSync(output).filter(name => name.includes(`-${appVersion}-`) && /\.(exe|dmg|tar\.gz)$/.test(name));
 const manifest = artifacts.map(name => ({ file: name, size: fs.statSync(path.join(output, name)).size,
   sha256: crypto.createHash('sha256').update(fs.readFileSync(path.join(output, name))).digest('hex') }));
-fs.writeFileSync(path.join(output, 'artifacts.json'), JSON.stringify({ version: appVersion, target, runtime: runtime.version, testedOnTargetOS: false, artifacts: manifest }, null, 2));
+fs.writeFileSync(path.join(output, 'artifacts.json'), JSON.stringify({ version: appVersion, target,
+  runtime: runtime.version, runtimeArchiveSHA256: runtime.sha256,
+  electron: target === 'linux-x64-web' ? null : desktopPackage.devDependencies.electron,
+  testedOnTargetOS: false, artifacts: manifest }, null, 2));
 console.log('Built:', output);

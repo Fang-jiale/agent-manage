@@ -173,6 +173,59 @@ async function createBrand(fx: Fixture & { trackBrand?(id: string): void }, admi
   return brand;
 }
 
+test("account auto-approval is limited to new valid registrations and the pairing code owner", async t => {
+  const fx = await setup(t);
+  if (!fx) return;
+  const conns: Conn[] = [];
+  const dial = async (url: string) => {
+    const c = await Conn.dial(fx.base + url);
+    conns.push(c);
+    return c;
+  };
+  try {
+    const admin = await dial("/ws/admin?token=" + jwtFor(fx.adminID));
+    const brand = await createBrand(fx, admin, "auto-" + crypto.randomUUID());
+    const registration = async (owner: string, agentID: string, brandID = brand.id) => {
+      const socket = await dial("/ws/agent?token=" + jwtFor(owner));
+      return socket.rpc("reg", proto.METHOD_REGISTER, {
+        agent_id: agentID, capabilities: [], brand_id: brandID, auto_approve_access: true,
+      });
+    };
+    const blocked = crypto.randomUUID(), own = crypto.randomUUID(), other = crypto.randomUUID();
+    assert.ok(!(await registration(fx.aliceID, blocked)).error);
+    assert.equal((await fx.db.getAgentRow(blocked))?.approval_status, "pending");
+    await fx.db.setAgentApproval(blocked, "rejected");
+    await fx.db.withTransaction(async conn => {
+      await conn.query("UPDATE users SET auto_approve_access = 1 WHERE id = ?", [fx.aliceID]);
+    });
+    assert.ok((await registration(fx.aliceID, blocked)).error);
+    assert.ok((await registration(fx.aliceID, own, "missing-brand")).error);
+    assert.ok(!(await registration(fx.aliceID, own)).error);
+    assert.equal((await fx.db.getAgentRow(own))?.approval_status, "approved");
+    assert.ok(!(await registration(fx.adminID, other)).error);
+    assert.equal((await fx.db.getAgentRow(other))?.approval_status, "pending");
+    assert.ok((await registration(fx.aliceID, other)).error);
+
+    // Legacy device sees the expected two frames, with no manual decision.
+    const created = (await admin.rpc("code", proto.METHOD_PAIRING_CREATE, { owner_id: fx.aliceID })).result as proto.PairingCodeCreateResult;
+    const connector_id = "legacy-" + crypto.randomUUID();
+    const legacy = await dial("/ws/agent?pair=1");
+    const pair = await legacy.rpc("pair", proto.METHOD_CONNECTOR_PAIR, { connector_id, code: created.code });
+    assert.equal((pair.result as proto.ConnectorPairResult).status, "pending");
+    const device = proto.decodeParams<proto.ConnectorCredentialParams>(await legacy.next(proto.METHOD_CONNECTOR_CREDENTIAL));
+    const client = await dial("/ws/agent");
+    assert.ok(!(await client.rpc("auth", "auth", { key: device.key })).error);
+    assert.ok(!(await client.rpc("hello", proto.METHOD_CONNECTOR_HELLO, { connector_id })).error);
+    const requests = (await admin.rpc("list", proto.METHOD_CONNECTOR_PENDING_LIST, {})).result as proto.ConnectorPendingListResult;
+    assert.ok(!requests.connectors.some(p => p.connector_id === connector_id));
+  } finally {
+    for (const c of conns) c.close();
+    await fx.db.deleteAgentsByOwner(fx.aliceID);
+    await fx.db.deleteAgentsByOwner(fx.adminID);
+    await fx.close();
+  }
+});
+
 test("brand CRUD 与鉴权", async (t) => {
   const fx = await setup(t);
   if (!fx) return;
@@ -262,7 +315,9 @@ test("治理模式：无品牌注册被拒，带品牌注册被覆盖名称/能�
     assert.equal(info.status, "pending");
 
     // 4. 待审批 agent 不接任务
-    const tc = await admin.rpc("t1", proto.METHOD_TASK_CREATE, {
+    const owner = await Conn.dial(`${fx.base}/ws/admin?scope=own&token=${jwtFor(fx.aliceID)}`);
+    conns.push(owner);
+    const tc = await owner.rpc("t1", proto.METHOD_TASK_CREATE, {
       agent_id: agentID, task_id: "task-pend", type: "chat", content: "hi",
     } satisfies proto.TaskCreateParams);
     assert.equal(tc.error?.code, proto.ERR_UNAUTHORIZED);
@@ -271,10 +326,20 @@ test("治理模式：无品牌注册被拒，带品牌注册被覆盖名称/能�
     // 5. 批准后可用：task.create 不再被挡，agent 连接收到 agent.chat
     const ap = await admin.rpc("a1", proto.METHOD_AGENT_APPROVE, { agent_id: agentID } satisfies proto.AgentApprovalParams);
     assert.equal(ap.error, undefined);
-    admin.send(proto.newRequest("t2", proto.METHOD_TASK_CREATE, {
+    // 管理员可在资产管理中看到该实例，不能通过个人工作台代替用户调用。
+    const adminChat = await Conn.dial(`${fx.base}/ws/admin?scope=own&token=${jwtFor(fx.adminID)}`);
+    conns.push(adminChat);
+    const ownList = await adminChat.next(proto.METHOD_ADMIN_AGENT_LIST);
+    assert.ok(!proto.decodeParams<proto.AgentListParams>(ownList).agents.some(a => a.id === agentID));
+    const denied = await adminChat.rpc("t-denied", proto.METHOD_TASK_CREATE, {
+      agent_id: agentID, task_id: "task-denied", type: "chat", content: "private agent",
+    } satisfies proto.TaskCreateParams);
+    assert.equal(denied.error?.code, proto.ERR_UNAUTHORIZED);
+    owner.send(proto.newRequest("t2", proto.METHOD_TASK_CREATE, {
       agent_id: agentID, task_id: "task-ok", type: "chat", content: "hi",
     } satisfies proto.TaskCreateParams));
     const chat = await good.next(proto.METHOD_AGENT_CHAT);
+    assert.equal(chat.id, "t2");
     assert.equal(proto.decodeParams<proto.AgentChatParams>(chat).agent_id, agentID); // 网关注入 agent_id
 
     // 6. 拒绝后再注册被拒
@@ -361,7 +426,9 @@ test("connector：hello → assign → sync → 注册即用（免审批）→ r
     assert.equal(info?.status, "online");
 
     // 任务直达，agent_id 注入
-    admin.send(proto.newRequest("t1", proto.METHOD_TASK_CREATE, {
+    const owner = await Conn.dial(`${fx.base}/ws/admin?scope=own&token=${jwtFor(fx.aliceID)}`);
+    conns.push(owner);
+    owner.send(proto.newRequest("t1", proto.METHOD_TASK_CREATE, {
       agent_id: agentID, task_id: "task-conn", type: "chat", content: "hello",
     } satisfies proto.TaskCreateParams));
     const chat = await connector.next(proto.METHOD_AGENT_CHAT);

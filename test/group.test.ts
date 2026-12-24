@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AddressInfo } from "node:net";
-import WebSocket from "ws";
+import WebSocket, { WebSocketServer } from "ws";
 import * as proto from "../src/protocol.ts";
 import { createGatewayServer, type GatewayConfig } from "../src/gateway.ts";
 import { Db, type DbAgentBrand } from "../src/db.ts";
@@ -40,13 +40,13 @@ function testConfig(): GatewayConfig {
 class Conn {
   private ws: WebSocket;
   private buffer: proto.Message[] = [];
-  private waiters: { method?: string; resolve: (m: proto.Message) => void; timer: NodeJS.Timeout }[] = [];
+  private waiters: { matches: (m: proto.Message) => boolean; resolve: (m: proto.Message) => void; timer: NodeJS.Timeout }[] = [];
 
   private constructor(ws: WebSocket) {
     this.ws = ws;
     ws.on("message", (data) => {
       const msg = JSON.parse(data.toString()) as proto.Message;
-      const idx = this.waiters.findIndex((w) => w.method === undefined || w.method === msg.method);
+      const idx = this.waiters.findIndex((w) => w.matches(msg));
       if (idx !== -1) {
         const [w] = this.waiters.splice(idx, 1);
         clearTimeout(w.timer);
@@ -70,7 +70,15 @@ class Conn {
   }
 
   next(method?: string, timeoutMs = 5000): Promise<proto.Message> {
-    const idx = this.buffer.findIndex((m) => method === undefined || m.method === method);
+    return this.matching((m) => method === undefined || m.method === method, method ?? "message", timeoutMs);
+  }
+
+  nextResponse(id: string, timeoutMs = 5000): Promise<proto.Message> {
+    return this.matching((m) => m.method === undefined && m.id === id, `response ${id}`, timeoutMs);
+  }
+
+  private matching(matches: (m: proto.Message) => boolean, label: string, timeoutMs: number): Promise<proto.Message> {
+    const idx = this.buffer.findIndex(matches);
     if (idx !== -1) {
       const [m] = this.buffer.splice(idx, 1);
       return Promise.resolve(m);
@@ -79,10 +87,10 @@ class Conn {
       const timer = setTimeout(() => {
         const i = this.waiters.findIndex((w) => w.resolve === wrapped);
         if (i !== -1) this.waiters.splice(i, 1);
-        reject(new Error(`timeout waiting for ${method ?? "message"}`));
+        reject(new Error(`timeout waiting for ${label}`));
       }, timeoutMs);
       const wrapped = (m: proto.Message): void => resolve(m);
-      this.waiters.push({ method, resolve: wrapped, timer });
+      this.waiters.push({ matches, resolve: wrapped, timer });
     });
   }
 
@@ -90,6 +98,30 @@ class Conn {
     this.ws.close();
   }
 }
+
+test("group test transport correlates RPC responses without consuming notifications", async () => {
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await new Promise<void>((resolve) => server.once("listening", resolve));
+  const accepted = new Promise<WebSocket>((resolve) => server.once("connection", resolve));
+  const conn = await Conn.dial(`ws://127.0.0.1:${(server.address() as AddressInfo).port}`);
+  const peer = await accepted;
+  try {
+    const response = conn.nextResponse("expected");
+    peer.send(JSON.stringify(proto.newNotification(proto.METHOD_SESSION_CHANGED, {
+      session_id: "session-a", agent_id: "agent-a", reason: "messages",
+    })));
+    peer.send(JSON.stringify(proto.newResponse("other", { status: "other" })));
+    peer.send(JSON.stringify(proto.newResponse("expected", { task_ids: ["task-a"] })));
+    assert.equal((await response).id, "expected");
+    assert.equal((await conn.nextResponse("other")).id, "other");
+    const notification = await conn.next(proto.METHOD_SESSION_CHANGED);
+    assert.equal(proto.decodeParams<{ session_id: string }>(notification).session_id, "session-a");
+  } finally {
+    conn.close();
+    peer.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
 
 async function registerAgent(conn: Conn, agentID: string): Promise<void> {
   conn.send(proto.newRequest(`reg-${agentID}`, proto.METHOD_REGISTER, {
@@ -128,13 +160,15 @@ async function startFixture(t: import("node:test").TestContext): Promise<Fixture
   }
   // 清理历史运行残留的群（失败中断时不一定走到 finally）
   for (const g of await db.listGroups(OWNER)) await db.deleteGroup(OWNER, g.id).catch(() => {});
-  const { server } = await createGatewayServer(testConfig(), STATIC_FILE, db, undefined);
+  const { server, hub } = await createGatewayServer(testConfig(), STATIC_FILE, db, undefined);
   await new Promise<void>((resolve) => server.listen(0, resolve));
   const port = (server.address() as AddressInfo).port;
   return {
     base: `ws://localhost:${port}`,
     db,
     close: async () => {
+      hub.shutdown();
+      await hub.waitForAllSessionWrites();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       for (const b of savedBrands) {
@@ -206,7 +240,7 @@ test("group CRUD and owner isolation", async (t) => {
     assert.equal((await otherConn.next()).error?.code, proto.ERR_INVALID_PARAMS);
 
     // 非属主 agent 不能入群
-    await upsertAgentRow(db, "grp-foreign", "someone-else");
+    await upsertAgentRow(db, "grp-foreign", "grp-other");
     userConn.send(proto.newRequest("ga-2", proto.METHOD_GROUP_ADD, { group_id: groupID, agent_id: "grp-foreign" } satisfies proto.GroupAddParams));
     assert.equal((await userConn.next()).error?.code, proto.ERR_INVALID_PARAMS);
 
@@ -265,19 +299,19 @@ test("group task.create fan-out, attribution and cancel", async (t) => {
     userConn.send(proto.newRequest("gc-1", proto.METHOD_GROUP_CREATE, {
       name: "fan", agent_ids: ["fan-a1", "fan-a2"],
     } satisfies proto.GroupCreateParams));
-    groupID = ((await userConn.next()).result as proto.GroupCreateResult).group_id;
+    groupID = ((await userConn.nextResponse("gc-1")).result as proto.GroupCreateResult).group_id;
 
     // 无 mentions → 拒绝（默认不触发）
     userConn.send(proto.newRequest("t0", proto.METHOD_TASK_CREATE, {
       group_id: groupID, task_id: `${rid}-gt-0`, type: "chat", content: "hi",
     } satisfies proto.TaskCreateParams));
-    assert.equal((await userConn.next()).error?.code, proto.ERR_INVALID_PARAMS);
+    assert.equal((await userConn.nextResponse("t0")).error?.code, proto.ERR_INVALID_PARAMS);
 
     // @全体 → fan-out，网关立即应答
     userConn.send(proto.newRequest("t1", proto.METHOD_TASK_CREATE, {
       group_id: groupID, task_id: `${rid}-gt-1`, type: "chat", content: "hi all", mentions: ["all"],
     } satisfies proto.TaskCreateParams));
-    const accepted = await userConn.next();
+    const accepted = await userConn.nextResponse("t1");
     assert.equal(accepted.error, undefined, JSON.stringify(accepted.error));
     const acc = accepted.result as { task_id: string; task_ids: string[]; group_id: string };
     assert.deepEqual(acc.task_ids, [`${rid}-gt-1#0`, `${rid}-gt-1#1`]);
@@ -318,7 +352,7 @@ test("group task.create fan-out, attribution and cancel", async (t) => {
     userConn.send(proto.newRequest("t2", proto.METHOD_TASK_CREATE, {
       group_id: groupID, task_id: `${rid}-gt-2`, type: "chat", content: "hi a2", mentions: ["fan-a2"],
     } satisfies proto.TaskCreateParams));
-    const acc2 = (await userConn.next()).result as { task_ids: string[] };
+    const acc2 = (await userConn.nextResponse("t2")).result as { task_ids: string[] };
     assert.deepEqual(acc2.task_ids, [`${rid}-gt-2`]);
     const chat3 = proto.decodeParams<proto.AgentChatParams>(await a2.next(proto.METHOD_AGENT_CHAT));
     assert.equal(chat3.task_id, `${rid}-gt-2`);
@@ -349,13 +383,13 @@ test("group task.create fan-out, attribution and cancel", async (t) => {
     userConn.send(proto.newRequest("t3", proto.METHOD_TASK_CREATE, {
       group_id: groupID, task_id: `${rid}-gt-3`, type: "chat", content: "cancel me", mentions: ["all"],
     } satisfies proto.TaskCreateParams));
-    await userConn.next();
+    await userConn.nextResponse("t3");
     await a1.next(proto.METHOD_AGENT_CHAT);
     await a2.next(proto.METHOD_AGENT_CHAT);
     userConn.send(proto.newRequest("tc-1", proto.METHOD_TASK_CANCEL, {
       group_id: groupID, task_id: `${rid}-gt-3`,
     } satisfies proto.TaskCancelParams));
-    const cancelResp = await userConn.next();
+    const cancelResp = await userConn.nextResponse("tc-1");
     assert.equal(cancelResp.error, undefined, JSON.stringify(cancelResp.error));
     const c1 = proto.decodeParams<proto.AgentCancelParams>(await a1.next(proto.METHOD_AGENT_CANCEL));
     const c2 = proto.decodeParams<proto.AgentCancelParams>(await a2.next(proto.METHOD_AGENT_CANCEL));
@@ -554,13 +588,13 @@ test("group fan-out skips offline members", async (t) => {
     userConn.send(proto.newRequest("gc-1", proto.METHOD_GROUP_CREATE, {
       name: "skip", agent_ids: ["skip-a1", "skip-a2"],
     } satisfies proto.GroupCreateParams));
-    groupID = ((await userConn.next()).result as proto.GroupCreateResult).group_id;
+    groupID = ((await userConn.nextResponse("gc-1")).result as proto.GroupCreateResult).group_id;
 
     // @全体 → 只派发在线的 skip-a1，响应声明跳过 skip-a2
     userConn.send(proto.newRequest("t1", proto.METHOD_TASK_CREATE, {
       group_id: groupID, task_id: `${rid}-st-1`, type: "chat", content: "hi all", mentions: ["all"],
     } satisfies proto.TaskCreateParams));
-    const acc = await userConn.next();
+    const acc = await userConn.nextResponse("t1");
     assert.equal(acc.error, undefined, JSON.stringify(acc.error));
     const res = acc.result as { task_ids: string[]; skipped_offline?: string[] };
     assert.deepEqual(res.task_ids, [`${rid}-st-1`]); // 单在线目标不派生 #n
@@ -577,10 +611,7 @@ test("group fan-out skips offline members", async (t) => {
     // @离线成员单挑 → 全离线 -32000（按 id 过滤，避开 a1 断开触发的 agentList 广播）
     const rpcID = async (id: string, method: string, params: object): Promise<proto.Message> => {
       userConn.send(proto.newRequest(id, method, params));
-      for (;;) {
-        const m = await userConn.next();
-        if (m.id === id) return m;
-      }
+      return userConn.nextResponse(id);
     };
     const miss = await rpcID("t2", proto.METHOD_TASK_CREATE, {
       group_id: groupID, task_id: `${rid}-st-2`, type: "chat", content: "hi", mentions: ["skip-a2"],
@@ -612,13 +643,11 @@ async function expectSilence(conn: Conn, ms = 300): Promise<void> {
   await assert.rejects(() => conn.next(undefined, ms), /timeout/);
 }
 
-// 按 id 等待 RPC 响应（跳过路上插进来的通知帧，如防抖后的 admin.agentList）
+// 按 id 等待 RPC 响应，保留途中到达的会话变更、进度等通知供对应断言读取。
 async function rpc<T>(conn: Conn, id: string, method: string, params: object): Promise<T> {
   conn.send(proto.newRequest(id, method, params));
-  for (;;) {
-    const m = await conn.next(undefined, 5000);
-    if (m.id === id) return (m.error ? m : m.result) as T;
-  }
+  const m = await conn.nextResponse(id);
+  return (m.error ? m : m.result) as T;
 }
 
 // 编排夹具：管理者 + 单 worker 群，@管理者发一轮任务
@@ -655,6 +684,85 @@ function completeTask(conn: Conn, agentID: string, taskID: string, finalText: st
     token: taskID,
     value: { kind: proto.PROGRESS_KIND_END, type: proto.CHUNK_TYPE_TEXT, agent_id: agentID, task_id: taskID, content: proto.textContent(finalText), done: true },
   } satisfies proto.ProgressParams));
+}
+
+test("pending agents cannot be added, delegated to or receive a group task even on a stale online route", async t => {
+  const fx = await startFixture(t);
+  if (!fx) return;
+  const { base, db } = fx;
+  const prefix = "approval-" + crypto.randomUUID().slice(0, 8);
+  const { groupID, parentTaskID, manager, worker, userConn, conns } = await orchestrationFixture(base, db, prefix);
+  const agentID = prefix + "-wrk";
+  try {
+    // Simulate an approval change before the gateway has received an updated registry entry.
+    await db.setAgentApproval(agentID, "pending");
+    const denied = await rpc<proto.Message>(userConn, "create", proto.METHOD_GROUP_CREATE,
+      { name: "pending", agent_ids: [agentID] });
+    assert.equal(denied.error?.code, proto.ERR_INVALID_PARAMS);
+    const add = await rpc<proto.Message>(userConn, "add", proto.METHOD_GROUP_ADD, { group_id: groupID, agent_id: agentID });
+    assert.equal(add.error?.code, proto.ERR_INVALID_PARAMS);
+    const sent = await rpc<{ skipped_offline: string[] }>(userConn, "all", proto.METHOD_TASK_CREATE, {
+      group_id: groupID, task_id: prefix + "-all", type: "chat", content: "hello", mentions: ["all"],
+    });
+    assert.deepEqual(sent.skipped_offline, [agentID]);
+    const chat = proto.decodeParams<proto.AgentChatParams>(await manager.next(proto.METHOD_AGENT_CHAT));
+    assert.deepEqual((chat.metadata?.group as { mentions: string[] }).mentions, [prefix + "-mgr"]);
+    const invoke = await rpc<proto.Message>(manager, "invoke", proto.METHOD_AGENT_TASK_INVOKE, {
+      group_id: groupID, parent_task_id: parentTaskID, target_agent_id: agentID, type: "chat", content: "delegate",
+    });
+    assert.equal(invoke.error?.code, proto.ERR_AGENT_NOT_FOUND);
+    const run = await rpc<proto.Message>(userConn, "run", proto.METHOD_GROUP_RUN, {
+      group_id: groupID, steps: [{ run: agentID, content: "template" }],
+    });
+    assert.equal(run.error?.code, proto.ERR_AGENT_NOT_FOUND);
+    await expectSilence(worker);
+  } finally {
+    for (const c of conns) c.close();
+    await db.deleteGroup(OWNER, groupID);
+    await fx.close();
+  }
+});
+
+for (const change of ["removed", "reassigned", "pending", "offline"]) {
+  test(`group.run stops before sharing previous output with a ${change} member`, async t => {
+    const fx = await startFixture(t);
+    if (!fx) return;
+    const { base, db } = fx;
+    const prefix = "route-" + crypto.randomUUID().slice(0, 8);
+    const { groupID, manager, worker, userConn, conns } = await orchestrationFixture(base, db, prefix);
+    const agentID = prefix + "-wrk";
+    try {
+      const run = await rpc<proto.GroupRunResult>(userConn, "run", proto.METHOD_GROUP_RUN, {
+        group_id: groupID,
+        steps: [{ run: prefix + "-mgr", content: "first" }, { run: agentID, content: "second {{prev}}" }],
+      });
+      const first = proto.decodeParams<proto.AgentChatParams>(await manager.next(proto.METHOD_AGENT_CHAT));
+      assert.equal(first.task_id, run.run_id + ":0");
+      if (change === "removed") {
+        await db.removeGroupMember(groupID, agentID);
+      } else if (change === "reassigned") {
+        await db.reassignAgent(agentID, "grp-other");
+        // Recreate a stale membership row as can exist in upgraded databases.
+        await db.addGroupMember(groupID, agentID);
+      } else if (change === "pending") {
+        await db.setAgentApproval(agentID, "pending");
+      } else {
+        worker.close();
+        await waitFor(async () => (await db.getAgentRow(agentID))?.status === "offline");
+      }
+      completeTask(manager, prefix + "-mgr", first.task_id, "private output");
+      const rows = () => db.listRuns({ ownerID: OWNER, sessionID: first.session_id });
+      await waitFor(async () => (await rows()).some(row => row.id === run.run_id && row.status === "failed"), 2000);
+      const runs = await rows();
+      assert.equal(runs.find(row => row.id === run.run_id)?.status, "failed");
+      assert.equal(runs.some(row => row.target_agent_id === agentID), false);
+      await expectSilence(worker, 100);
+    } finally {
+      for (const c of conns) c.close();
+      await db.deleteGroup(OWNER, groupID);
+      await fx.close();
+    }
+  });
 }
 
 // P0-1：invocation_id 幂等（运行中去重 + 结束后重发）、context_policy 默认 final_only
@@ -906,12 +1014,12 @@ test("per-parent subtask cap and group lifecycle cascade cancel", async (t) => {
     userConn.send(proto.newRequest("gc", proto.METHOD_GROUP_CREATE, {
       name: "cap", agent_ids: [`cap-${rid}-mgr`, wrk], manager_agent_id: `cap-${rid}-mgr`,
     } satisfies proto.GroupCreateParams));
-    groupID = ((await userConn.next()).result as proto.GroupCreateResult).group_id;
+    groupID = ((await userConn.nextResponse("gc")).result as proto.GroupCreateResult).group_id;
     const parentTaskID = `${rid}-cap-pt`;
     userConn.send(proto.newRequest("t", proto.METHOD_TASK_CREATE, {
       group_id: groupID, task_id: parentTaskID, type: "chat", content: "go", mentions: [`cap-${rid}-mgr`],
     } satisfies proto.TaskCreateParams));
-    await userConn.next();
+    await userConn.nextResponse("t");
     await mgr.next(proto.METHOD_AGENT_CHAT);
 
     // 连发 4 个子任务（worker 不应答，全部未决）→ 第 5 个 -32006
@@ -920,7 +1028,7 @@ test("per-parent subtask cap and group lifecycle cascade cancel", async (t) => {
         parent_task_id: parentTaskID, group_id: groupID, target_agent_id: wrk,
         invocation_id: `s-${i}`, type: "chat", content: `job ${i}`,
       } satisfies proto.AgentTaskInvokeParams));
-      const r = (await mgr.next()).result as proto.AgentTaskInvokeResult;
+      const r = (await mgr.nextResponse(`cap-${i}`)).result as proto.AgentTaskInvokeResult;
       assert.equal(r.status, "dispatched", `invoke #${i}`);
       await worker.next(proto.METHOD_AGENT_CHAT);
     }
@@ -928,11 +1036,11 @@ test("per-parent subtask cap and group lifecycle cascade cancel", async (t) => {
       parent_task_id: parentTaskID, group_id: groupID, target_agent_id: wrk,
       invocation_id: "s-5", type: "chat", content: "job 5",
     } satisfies proto.AgentTaskInvokeParams));
-    assert.equal((await mgr.next()).error?.code, proto.ERR_ORCHESTRATION_VIOLATION);
+    assert.equal((await mgr.nextResponse("cap-5")).error?.code, proto.ERR_ORCHESTRATION_VIOLATION);
 
     // group.remove：worker 出群 → 其未完成任务被取消
     userConn.send(proto.newRequest("grm", proto.METHOD_GROUP_REMOVE, { group_id: groupID, agent_id: wrk } satisfies proto.GroupRemoveParams));
-    await userConn.next();
+    await userConn.nextResponse("grm");
     let cancels = 0;
     for (;;) {
       try {
@@ -948,15 +1056,15 @@ test("per-parent subtask cap and group lifecycle cascade cancel", async (t) => {
     userConn.send(proto.newRequest("gc2", proto.METHOD_GROUP_CREATE, {
       name: "cap2", agent_ids: [`cap-${rid}-mgr`, wrk],
     } satisfies proto.GroupCreateParams));
-    const gid2 = ((await userConn.next()).result as proto.GroupCreateResult).group_id;
+    const gid2 = ((await userConn.nextResponse("gc2")).result as proto.GroupCreateResult).group_id;
     userConn.send(proto.newRequest("t2", proto.METHOD_TASK_CREATE, {
       group_id: gid2, task_id: `${rid}-cap2`, type: "chat", content: "hi", mentions: ["all"],
     } satisfies proto.TaskCreateParams));
-    await userConn.next();
+    await userConn.nextResponse("t2");
     await mgr.next(proto.METHOD_AGENT_CHAT);
     await worker.next(proto.METHOD_AGENT_CHAT);
     userConn.send(proto.newRequest("gdel", proto.METHOD_GROUP_DELETE, { group_id: gid2 } satisfies proto.GroupDeleteParams));
-    await userConn.next();
+    await userConn.nextResponse("gdel");
     const cancelMgr = proto.decodeParams<proto.AgentCancelParams>(await mgr.next(proto.METHOD_AGENT_CANCEL));
     const cancelWrk = proto.decodeParams<proto.AgentCancelParams>(await worker.next(proto.METHOD_AGENT_CANCEL));
     assert.equal(cancelMgr.task_id, `${rid}-cap2#0`);

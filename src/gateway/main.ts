@@ -159,6 +159,7 @@ export async function main(staticFile: string): Promise<void> {
       void (async () => {
         server.close();
         server.closeAllConnections();
+        await hub.waitForAllSessionWrites().catch((e) => logger.error("session drain failed", { error: String(e) }));
         await hub.bus?.stop().catch((e) => logger.error("bus stop failed", { error: String(e) }));
         await db.close().catch((e) => logger.error("db close failed", { error: String(e) }));
         logger.info("shutdown complete");

@@ -1,6 +1,7 @@
 import { WebSocket } from "ws";
 import * as proto from "../protocol.ts";
 import { AsyncQueue, type LocalAgentAdapter, type LocalAgentEvent } from "./types.ts";
+import { initializationTimeoutMs } from "./initialization.ts";
 
 // WSAdapter 与本地 Agent 通过 WebSocket 通信（本地 Agent 接口标准 §2.3）：
 // AgentClient 作为 WS 客户端连接，消息为单条 JSON（非 JSONL），其余语义与
@@ -33,7 +34,7 @@ export class WSAdapter implements LocalAgentAdapter {
   }
 
   static async create(url: string, agentID?: string): Promise<WSAdapter> {
-    const ws = new WebSocket(url);
+    const ws = new WebSocket(url, { handshakeTimeout: initializationTimeoutMs() });
     await new Promise<void>((resolve, reject) => {
       ws.once("open", () => resolve());
       ws.once("error", (e) => reject(new Error(`ws connect failed: ${e.message}`)));
@@ -43,9 +44,18 @@ export class WSAdapter implements LocalAgentAdapter {
     ws.on("close", () => adapter.onClose());
     ws.on("error", () => adapter.onClose());
 
-    await adapter.handshake(agentID);
-    // 等一小段 lifecycle.register（非强制）
-    await adapter.waitRegister(5000);
+    try {
+      await adapter.handshake(agentID);
+      // 等一小段 lifecycle.register（非强制）
+      await adapter.waitRegister(5000);
+      if (adapter.closed) throw new Error("local agent disconnected during initialization");
+    } catch (error) {
+      // Failed setup owns this socket: terminate it, including a peer that never
+      // completes the close handshake, instead of letting it resolve later.
+      ws.terminate();
+      adapter.onClose();
+      throw error;
+    }
     return adapter;
   }
 
@@ -53,6 +63,8 @@ export class WSAdapter implements LocalAgentAdapter {
     if (this.closed) return;
     this.closed = true;
     this.eventsQueue.close();
+    this.registerWaiter?.();
+    this.registerWaiter = undefined;
     for (const q of this.queues.values()) q.close();
     this.queues.clear();
     // 等待中的 ack 一并判失败（连接断了）
@@ -68,7 +80,16 @@ export class WSAdapter implements LocalAgentAdapter {
 
   private handshake(agentID?: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("no response to lifecycle.initialize")), 10_000);
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        this.ws.off("message", onMessage);
+        this.ws.off("close", onClose);
+        this.ws.off("error", onError);
+      };
+      const fail = (error: Error): void => { cleanup(); reject(error); };
+      const onClose = (): void => fail(new Error("local agent disconnected during initialization"));
+      const onError = (error: Error): void => fail(error);
+      const timer = setTimeout(() => fail(new Error("no response to lifecycle.initialize")), initializationTimeoutMs());
       const onMessage = (data: WebSocket.RawData): void => {
         let msg: proto.Message;
         try {
@@ -77,8 +98,7 @@ export class WSAdapter implements LocalAgentAdapter {
           return;
         }
         if (msg.id === "init-1") {
-          clearTimeout(timer);
-          this.ws.off("message", onMessage);
+          cleanup();
           if (msg.error) {
             reject(new Error(`initialize error: json-rpc error ${msg.error.code}: ${msg.error.message}`));
             return;
@@ -86,24 +106,27 @@ export class WSAdapter implements LocalAgentAdapter {
           if (this.capabilities.length === 0) {
             this.capabilities = [{ type: "chat", name: "general", description: "通用对话能力" }];
           }
-          this.writeMessage(proto.newNotification(proto.METHOD_LIFECYCLE_INITIALIZED, {}));
-          resolve();
+          try { this.writeMessage(proto.newNotification(proto.METHOD_LIFECYCLE_INITIALIZED, {})); resolve(); }
+          catch (error) { reject(error); }
         }
       };
       this.ws.on("message", onMessage);
-      this.writeMessage(proto.newRequest("init-1", proto.METHOD_LIFECYCLE_INITIALIZE, {
+      this.ws.once("close", onClose);
+      this.ws.once("error", onError);
+      try { this.writeMessage(proto.newRequest("init-1", proto.METHOD_LIFECYCLE_INITIALIZE, {
         protocolVersion: "1.0.0",
         capabilities: { chat: {}, streaming: {}, confirmations: {}, prompts: {} },
         clientInfo: { name: "agent-client", version: "1.0.0" },
         // C3：网关认可的本实例 ID（语义同 StdioAdapter.handshake）
         ...(agentID ? { agentInfo: { agent_id: agentID } } : {}),
-      } satisfies proto.InitializeParams));
+      } satisfies proto.InitializeParams)); }
+      catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
     });
   }
 
   // register 可能在 initialize 响应前后到达；给它一个短窗口
   private waitRegister(timeoutMs: number): Promise<void> {
-    if (this.gotRegister) return Promise.resolve();
+    if (this.gotRegister || this.closed) return Promise.resolve();
     return new Promise((resolve) => {
       const timer = setTimeout(resolve, timeoutMs);
       timer.unref();
@@ -146,7 +169,7 @@ export class WSAdapter implements LocalAgentAdapter {
       case "task.completed": {
         // 兜底：agent 终结任务时只发 event.error / task.completed、不发
         // done:true chunk 的实现，队列会挂到超时——这里合成终止 chunk
-        if (msg.method !== "event.notification") {
+        if (msg.method === "event.error" || msg.method === "task.completed") {
           const p = (msg.params ?? {}) as { task_id?: string; message?: string; summary?: string };
           const q = p.task_id ? this.queues.get(p.task_id) : undefined;
           if (q) {

@@ -34,40 +34,44 @@
         <div class="admin-body">
             <nav class="admin-nav" aria-label="管理导航">
                 <div class="admin-nav-title">管理后台</div>
-                <button class="admin-nav-item" data-tab="connect"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="2" width="12" height="9" rx="1.5"/><path d="M5 14h6M8 11v3M5 6.5h6M8 3.5v6"/></svg>接入设备</button>
                 <button class="admin-nav-item" data-tab="overview">
                     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 13.5v-4M6.5 13.5V7M10.5 13.5V9.5M14.5 13.5V4.5"/></svg>
                     概览</button>
+                <button class="admin-nav-item" data-tab="connect"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="2" width="12" height="9" rx="1.5"/><path d="M5 14h6M8 11v3M5 6.5h6M8 3.5v6"/></svg>接入设备</button>
                 <button class="admin-nav-item" data-tab="users">
                     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="5.5" r="2.5"/><path d="M3 13.5c.6-2.6 2.6-4 5-4s4.4 1.4 5 4"/></svg>
                     用户管理</button>
+                <button class="admin-nav-item" data-tab="directory" hidden>
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="5.5" y="1.5" width="5" height="4" rx="1"/><path d="M8 5.5V8M3.5 10.5V8h9v2.5"/><rect x="1.5" y="10.5" width="4" height="4" rx="1"/><rect x="10.5" y="10.5" width="4" height="4" rx="1"/></svg>
+                    组织通讯录</button>
                 <button class="admin-nav-item" data-tab="agents">
                     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M5.5 6.5L8 8.5l-2.5 2M9 11h2.5"/></svg>
                     智能体管理<span class="chip amber" id="navAgentsPending" style="display:none;margin-left:6px"></span></button>
                 <button class="admin-nav-item" data-tab="brands">
                     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 2.5h5.6l5.4 5.4-5.6 5.6-5.4-5.4z"/><circle cx="6" cy="6" r="1.2"/></svg>
-                    品牌管理</button>
+                    品牌与安装包</button>
                 <button class="admin-nav-item" data-tab="keys">
                     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="5.5" cy="8" r="2.5"/><path d="M8 8h6M12 8v2.5M14 8v1.8"/></svg>
-                    设备密钥</button>
+                    接入凭证</button>
                 <a class="admin-download" href="/clients" target="_blank">下载客户端 ↗</a>
             </nav>
             <div class="admin-content">
                 <div class="admin-notice" id="adminConnectionNotice" role="status" hidden></div>
                 <div class="admin-page" id="adminPageConnect">
                     <h2>接入一台设备</h2>
-                    <div class="admin-page-desc">下载客户端、填写接入信息、等待批准，全程无需编辑启动脚本。</div>
+                    <div class="admin-page-desc">下载客户端并填写接入信息。支持自动接入的账号在配对码验证通过后即可使用。</div>
                     <div class="connect-steps">
-                        <section><h3>1. 下载并启动客户端</h3><p>Windows 使用 Setup；麒麟 ARM64 解压后启动；Linux x64 打开本机 Web 管理。</p><a class="btn btn-primary" href="/clients" target="_blank">选择系统并下载</a></section>
-                        <section><h3>2. 填写接入信息</h3><p>将组织地址和配对码填入客户端。请保留地址中的端口。</p><div class="connect-address"><code id="connectOrganization"></code><button class="btn btn-ghost" id="copyOrganization">复制地址</button></div><button class="btn btn-primary" id="connectGenerateCode">生成配对码</button></section>
-                        <section><h3>3. 等待设备上线</h3><p>管理员批准接入后，在客户端安装并启用智能体，即可回到工作台对话。</p><button class="btn btn-ghost" id="connectViewDevices">查看设备与接入审批</button></section>
+                        <section><h3>1. 下载并启动客户端</h3><p>Windows 使用 Setup；麒麟 ARM64 解压后启动；Linux x64 打开本机 Web 管理。</p><a class="btn btn-ghost" href="/clients" target="_blank">选择系统并下载</a></section>
+                        <section><h3>2. 填写接入信息</h3><p>将组织地址和配对码填入客户端。请保留地址中的端口。</p><div class="connect-address"><code id="connectOrganization"></code><button class="btn btn-ghost" id="copyOrganization">复制地址</button></div><div class="connect-lifetime"><label for="connectPairLifetime">配对码有效期</label><select id="connectPairLifetime"><option value="600">10 分钟</option><option value="3600">1 小时</option><option value="86400" selected>24 小时</option><option value="604800">7 天</option></select></div><button class="btn btn-primary" id="connectGenerateCode">生成配对码</button></section>
+                        <section><h3>3. 查看连接结果</h3><p>显示已连接时即可添加智能体。如果提示等待审批，收到申请编号后可以离线，获批后重新启动客户端即可接入。</p><button class="btn btn-ghost" id="connectViewDevices">查看设备与接入审批</button></section>
                     </div>
                 </div>
                 <div class="admin-page" id="adminPageOverview">
                     <div class="overview-heading"><div><h2>运行概览</h2><div class="admin-page-desc">查看组织运行情况，快速处理设备接入和管理工作。</div></div><button class="btn btn-ghost" id="refreshOverview">刷新状态</button></div>
                     <div id="overviewStatus" class="overview-status" role="status">连接后更新运行状态</div>
+                    <section class="overview-attention" aria-labelledby="overviewAttentionTitle"><h3 id="overviewAttentionTitle">需要处理</h3><div id="overviewAttention" role="status">连接后检查待审批设备和离线智能体</div></section>
                     <div class="stat-cards" id="overviewCards"></div>
-                    <div class="overview-shortcuts"><button data-destination="connect"><strong>接入新设备</strong><span>下载客户端、生成配对码并完成审批</span></button><button data-destination="agents"><strong>管理智能体</strong><span>检查在线状态、处理异常和分配实例</span></button><button data-destination="brands"><strong>管理产品发布</strong><span>维护产品目录与不同平台的安装包</span></button></div>
+                    <div class="overview-shortcuts"><button data-destination="connect"><strong>接入新设备</strong><span>下载客户端、生成配对码并完成审批</span></button><button data-destination="agents"><strong>管理智能体</strong><span>检查在线状态、处理异常和分配实例</span></button><button data-destination="brands"><strong>品牌与安装包</strong><span>维护产品目录与不同平台的安装包</span></button></div>
                 </div>
                 <div class="admin-page" id="adminPageUsers">
                     <h2>用户管理</h2>
@@ -90,19 +94,49 @@
                         <button id="adminUserNext">下一页</button>
                     </div>
                 </div>
+                <div class="admin-page" id="adminPageDirectory" hidden>
+                    <div class="overview-heading">
+                        <div>
+                            <h2>组织通讯录</h2>
+                            <p class="admin-page-desc">启用的用户自动加入通讯录。数字员工发布后全员可见，个人智能体仅本人可见。</p>
+                        </div>
+                        <button class="btn btn-primary" id="directoryPublish" disabled>发布数字员工</button>
+                    </div>
+                    <div class="admin-toolbar directory-tools">
+                        <input type="search" id="directoryQuery" maxlength="160" placeholder="搜索姓名、员工编号或岗位" aria-label="搜索组织通讯录" autocomplete="off">
+                        <select id="directoryKind" aria-label="按身份筛选"><option value="">全部身份</option><option value="human">真人员工</option><option value="digital">数字员工</option></select>
+                        <select id="directoryDepartment" aria-label="按部门及下级部门筛选"><option value="">全部部门</option></select>
+                        <button class="btn btn-ghost" id="directoryReset" hidden>清除筛选</button>
+                        <span class="spacer"></span>
+                        <button class="btn btn-ghost" id="directoryRefresh">刷新</button>
+                    </div>
+                    <div class="directory-status" id="directoryStatus" role="status">正在读取通讯录…</div>
+                    <div class="admin-table-wrap">
+                        <table class="admin-table directory-table" aria-label="通讯录成员">
+                            <thead><tr><th>成员</th><th>员工编号</th><th>部门</th><th>岗位</th><th style="text-align:right">操作</th></tr></thead>
+                            <tbody id="directoryRows"></tbody>
+                        </table>
+                        <div class="admin-empty" id="directoryEmpty" hidden></div>
+                    </div>
+                    <div class="pager" id="directoryPager" hidden>
+                        <span id="directoryPageInfo"></span>
+                        <button id="directoryPrev">上一页</button>
+                        <button id="directoryNext">下一页</button>
+                    </div>
+                </div>
                 <div class="admin-page" id="adminPageAgents">
                     <h2>智能体管理</h2>
-                    <div class="admin-page-desc">全量 智能体 注册表（含离线历史），实时状态优先</div>
+                    <div class="admin-page-desc">全部智能体（含离线历史），显示最新运行状态</div>
                     <div id="pendingConnBlock" style="display:none">
                         <div class="admin-toolbar">
-                            <span style="font-size:13px;font-weight:600">待接入 Connector</span>
+                            <span style="font-size:13px;font-weight:600">待审批设备</span>
                             <span class="chip amber" id="pendingConnCount"></span>
                             <span class="spacer"></span>
                             <button class="btn btn-ghost" id="pendingConnRefresh">刷新</button>
                         </div>
-                        <div class="admin-table-wrap">
+                        <div class="admin-table-wrap" id="pendingConnWrap">
                             <table class="admin-table">
-                                <thead><tr><th>Connector</th><th>所有者</th><th>平台</th><th>IP</th><th>配对时间</th><th style="text-align:right">操作</th></tr></thead>
+                                <thead><tr><th>设备与申请编号</th><th>所有者</th><th>平台</th><th>IP</th><th>申请时间与截止时间</th><th style="text-align:right">操作</th></tr></thead>
                                 <tbody id="pendingConnRows"></tbody>
                             </table>
                         </div>
@@ -133,8 +167,8 @@
                     </div>
                 </div>
                 <div class="admin-page" id="adminPageBrands">
-                    <h2>品牌管理</h2>
-                    <div class="admin-page-desc">维护 智能体 品牌：名称、描述、能力标签与 Logo</div>
+                    <h2>品牌与安装包</h2>
+                    <div class="admin-page-desc">维护智能体品牌：名称、描述、能力标签与 Logo</div>
                     <div class="admin-toolbar">
                         <span class="spacer"></span>
                         <button class="btn btn-primary" id="adminCreateBrandBtn">新建品牌</button>
@@ -148,7 +182,7 @@
                     </div>
 
                     <h2 style="margin-top:24px">产品分发</h2>
-                    <div class="admin-page-desc">上传 智能体 产品安装包（tar.gz，内含 manifest.json）供终端在本地管理页一键安装；manifest 可在此编辑，服务端版本为准</div>
+                    <div class="admin-page-desc">上传智能体安装包（tar.gz，内含 manifest.json）供客户端在智能体中心一键安装；manifest 可在此编辑，服务端版本为准</div>
                     <div class="admin-toolbar">
                         <input type="file" id="adminPkgFile" accept=".tar.gz,.tgz" style="display:none">
                         <span id="adminPkgStatus" style="font-size:12.5px;color:var(--text-tertiary)"></span>
@@ -164,34 +198,73 @@
                     </div>
                 </div>
                 <div class="admin-page" id="adminPageKeys">
-                    <h2>设备密钥</h2>
-                    <div class="admin-page-desc">供 AgentClient 长期接入（client -key 参数），明文仅在创建时展示一次</div>
-                    <div class="admin-toolbar">
-                        <select id="adminKeyOwner" style="width:150px"><option value="">我自己</option></select>
-                        <span class="spacer"></span>
-                        <input type="text" id="adminNewKeyName" placeholder="密钥备注名（如 办公室 iMac）" style="width:200px" autocomplete="off" readonly onfocus="this.removeAttribute('readonly')">
-                        <button class="btn btn-primary" id="adminCreateKeyBtn">创建密钥</button>
+                    <h2>接入凭证</h2>
+                    <div class="key-switcher">
+                        <div class="key-switch" role="group" aria-label="接入方式">
+                            <button id="adminKeyAgentTab" aria-pressed="true" aria-controls="keyAgentPanel">智能体凭证</button>
+                            <button id="adminKeyDeviceTab" aria-pressed="false" aria-controls="keyDevicePanel">设备凭证</button>
+                        </div>
+                        <label id="adminKeyOwnerField" hidden>凭证归属人<select id="adminKeyOwner"><option value="">我自己</option></select></label>
                     </div>
+                    <section id="keyAgentPanel" aria-labelledby="adminKeyAgentTab">
+                        <p class="key-intro">一个智能体凭证绑定一个直连实例。运行时只需网关地址 <code>YWM_GATEWAY</code> 和智能体凭证 <code>YWM_DEVICE_KEY</code>。</p>
+                        <div class="key-address">
+                            <span>网关地址</span><code id="adminKeyGateway"></code>
+                            <button type="button" id="adminKeyGatewayCopy">复制网关地址</button>
+                        </div>
+                        <form id="adminKeyForm" autocomplete="off">
+                            <fieldset class="admin-toolbar key-tools" id="adminKeyFields" aria-label="创建智能体凭证">
+                                <div class="key-binding-options">
+                                    <label>直连实例<select id="adminKeyTarget" disabled><option value="">正在加载…</option></select></label>
+                                    <label>凭证备注名<input type="text" id="adminNewKeyName" placeholder="例如，值班岗生产环境" maxlength="128" autocomplete="off"></label>
+                                    <label id="adminKeyIDField" hidden>新实例 ID<input id="adminKeyAgentID" type="text" spellcheck="false" autocapitalize="off" placeholder="例如 duty-agent.01" aria-describedby="adminKeyHint"></label>
+                                    <label id="adminKeyBrandField" hidden>品牌<select id="adminKeyBrand"></select></label>
+                                    <div id="adminKeyBrandFixed" hidden><span>已绑定品牌</span><strong id="adminKeyBrandName"></strong><code id="adminKeyBrandID"></code></div>
+                                </div>
+                                <div class="key-form-footer">
+                                    <div>
+                                        <p id="adminKeyHint" role="status"></p>
+                                        <p class="key-note">直连始终使用 WebSocket。品牌的 <code>conn_type</code> 仅用于本地适配。</p>
+                                    </div>
+                                    <button type="button" class="btn btn-ghost" id="adminKeyRetry" hidden>重新加载</button>
+                                    <button type="submit" class="btn btn-primary" id="adminCreateKeyBtn" disabled>创建智能体凭证</button>
+                                </div>
+                            </fieldset>
+                        </form>
+                    </section>
+                    <section id="keyDevicePanel" aria-labelledby="adminKeyDeviceTab" hidden>
+                        <p class="key-intro">用当前登录账号生成一次性配对码。在 AgentClient 的“连接组织”中输入组织地址和配对码，接入后设备会自动保存连接器（Connector）凭证。</p>
+                        <div class="admin-toolbar">
+                            <label for="adminPairLifetime">配对码有效期</label><select id="adminPairLifetime"><option value="600">10 分钟</option><option value="3600">1 小时</option><option value="86400" selected>24 小时</option><option value="604800">7 天</option><option value="custom">自定义秒数</option></select>
+                            <input type="text" id="adminPairTtl" aria-label="自定义配对码有效期（秒）" inputmode="numeric" placeholder="秒数，留空默认 24 小时" style="width:190px" autocomplete="off" hidden>
+                            <span class="spacer"></span>
+                            <button class="btn btn-primary" id="adminCreatePairBtn">生成配对码</button>
+                        </div>
+                        <div class="admin-table-wrap">
+                            <table class="admin-table">
+                                <thead><tr><th>配对码 ID</th><th>创建时间</th><th>过期时间</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
+                                <tbody id="adminPairRows"></tbody>
+                            </table>
+                            <div class="admin-empty" id="adminPairEmpty" style="display:none">暂无配对码</div>
+                        </div>
+                        <details class="key-legacy" id="adminKeyLegacy">
+                            <summary>兼容旧版接入 · 未绑定通用密钥</summary>
+                            <p class="key-note">仅供旧版程序使用。通用密钥不绑定实例，无法用于智能体自主通信。</p>
+                            <form id="adminKeyLegacyForm" autocomplete="off">
+                                <fieldset class="admin-toolbar key-tools" id="adminKeyLegacyFields" aria-label="创建通用密钥">
+                                    <input type="text" id="adminKeyLegacyName" aria-label="通用密钥备注名" placeholder="通用密钥备注名" maxlength="128" autocomplete="off">
+                                    <button type="submit" class="btn btn-ghost" id="adminKeyLegacyCreate">创建通用密钥</button>
+                                </fieldset>
+                            </form>
+                        </details>
+                    </section>
+                    <h3 id="adminKeyListTitle">已签发的智能体凭证</h3>
                     <div class="admin-table-wrap">
-                        <table class="admin-table">
-                            <thead><tr><th>名称</th><th>创建时间</th><th>最近使用</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
+                        <table class="admin-table key-table">
+                            <thead><tr><th>备注名</th><th>绑定信息</th><th>创建时间</th><th>最近使用</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
                             <tbody id="adminKeyRows"></tbody>
                         </table>
-                        <div class="admin-empty" id="adminKeyEmpty" style="display:none">暂无设备密钥</div>
-                    </div>
-                    <h2 style="margin-top:28px">配对码</h2>
-                    <div class="admin-page-desc">一次性接入码（client -pair 参数），明文仅在创建时展示一次</div>
-                    <div class="admin-toolbar">
-                        <span class="spacer"></span>
-                        <input type="text" id="adminPairTtl" placeholder="有效期秒数（默认 86400）" style="width:170px" autocomplete="off">
-                        <button class="btn btn-primary" id="adminCreatePairBtn">生成配对码</button>
-                    </div>
-                    <div class="admin-table-wrap">
-                        <table class="admin-table">
-                            <thead><tr><th>配对码 ID</th><th>创建时间</th><th>过期时间</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
-                            <tbody id="adminPairRows"></tbody>
-                        </table>
-                        <div class="admin-empty" id="adminPairEmpty" style="display:none">暂无配对码</div>
+                        <div class="admin-empty" id="adminKeyEmpty" style="display:none">暂无智能体凭证</div>
                     </div>
                 </div>
             </div>
@@ -199,6 +272,36 @@
     </div>
 
     <div class="toast-container" id="toastContainer"></div>
+
+    <dialog class="modal create-user-dialog directory-editor" id="directoryEditor" aria-labelledby="directoryEditorTitle" aria-describedby="directoryScope">
+        <h3 id="directoryEditorTitle">编辑员工档案</h3>
+        <p id="directoryScope"></p>
+        <form id="directoryForm">
+            <div class="form-field" id="directoryAgentField" hidden>
+                <label for="directoryAgent">服务端智能体</label>
+                <select id="directoryAgent" aria-describedby="directoryAgentHint"></select>
+                <p class="form-hint" id="directoryAgentHint">仅列出已审批且归属管理员的可发布智能体。请选用专门向全员提供服务的实例。</p>
+            </div>
+            <div class="directory-member-ref" id="directoryMemberRef"></div>
+            <div class="form-field"><label for="directoryDisplayName">显示名称</label><input id="directoryDisplayName" type="text" required maxlength="128" autocomplete="off"></div>
+            <div class="form-field">
+                <label for="directoryEmployeeID">员工编号</label>
+                <input id="directoryEmployeeID" type="text" required maxlength="64" autocomplete="off" aria-describedby="directoryEmployeeHint">
+                <p class="form-hint" id="directoryEmployeeHint"></p>
+            </div>
+            <div class="form-field">
+                <label for="directoryPath">部门路径</label>
+                <input id="directoryPath" type="text" list="directoryPaths" maxlength="255" autocomplete="off" placeholder="例如 总部 / 技术部 / 测试组">
+                <datalist id="directoryPaths"></datalist>
+            </div>
+            <div class="form-field"><label for="directoryPosition">岗位</label><input id="directoryPosition" type="text" maxlength="64" autocomplete="off" placeholder="例如 测试工程师"></div>
+            <p class="directory-error" id="directoryError" role="alert" hidden></p>
+            <div class="modal-actions">
+                <button type="button" class="btn btn-ghost" id="directoryCancel">取消</button>
+                <button type="submit" class="btn btn-primary" id="directorySave">保存</button>
+            </div>
+        </form>
+    </dialog>
 
     <dialog class="modal create-user-dialog" id="createUserDialog" aria-labelledby="createUserTitle">
         <h3 id="createUserTitle">创建用户</h3>
@@ -215,6 +318,10 @@
         <h3 id="resetPasswordTitle">重置用户密码</h3><p id="resetPasswordUser"></p>
         <form id="resetPasswordForm"><div class="form-field"><label for="resetPasswordValue">新密码</label><input id="resetPasswordValue" type="password" minlength="6" autocomplete="new-password" required placeholder="至少 6 位"></div><div class="form-field"><label for="resetPasswordConfirm">再次输入新密码</label><input id="resetPasswordConfirm" type="password" autocomplete="new-password" required></div><p class="form-hint">保存后，该用户需要重新登录。</p><div class="modal-actions"><button class="btn btn-ghost" id="resetPasswordCancel" type="button">取消</button><button class="btn btn-primary" type="submit">确认重置</button></div></form>
     </dialog>
+    <dialog class="modal create-user-dialog" id="deleteUserDialog" aria-labelledby="deleteUserTitle" aria-describedby="deleteUserImpact">
+        <h3 id="deleteUserTitle">删除用户</h3><p id="deleteUserImpact"></p>
+        <form id="deleteUserForm"><div class="form-field"><label for="deleteUserConfirmation">输入完整用户名以确认删除</label><input id="deleteUserConfirmation" type="text" autocomplete="off" required></div><div class="modal-actions"><button class="btn btn-ghost" id="deleteUserCancel" type="button">取消</button><button class="btn btn-danger-ghost" id="deleteUserSubmit" type="submit" disabled>永久删除用户</button></div></form>
+    </dialog>
 
     <div class="modal-overlay" id="modalOverlay">
         <div class="modal">
@@ -228,10 +335,24 @@
     </div>
 
     <div class="modal-overlay" id="keyCreatedOverlay">
-        <div class="modal">
-            <h3>密钥已创建</h3>
-            <p>请立即保存，明文只展示这一次：</p>
+        <div class="modal key-created">
+            <h3 id="keyCreatedTitle">智能体凭证已创建</h3>
+            <p id="keyCreatedHint"></p>
+            <div id="keyCreatedAgent">
+                <div class="key-output-label">网关地址 <code>YWM_GATEWAY</code></div>
+                <div class="key-address"><code id="keyCreatedGateway"></code><button id="keyCreatedGatewayCopy">复制网关地址</button></div>
+                <div class="key-output-label">智能体凭证 <code>YWM_DEVICE_KEY</code></div>
+            </div>
             <div class="key-plaintext" id="keyCreatedValue"></div>
+            <p class="key-once">明文仅展示一次，请立即复制并妥善保存。</p>
+            <div id="keyCreatedReference">
+                <div class="key-note">实例与品牌信息仅供核对，无需配置。</div>
+                <dl class="key-reference">
+                    <dt>实例 ID</dt><dd><code id="keyCreatedID"></code></dd>
+                    <dt>品牌</dt><dd id="keyCreatedBrand"></dd>
+                    <dt>品牌 ID</dt><dd><code id="keyCreatedBrandID"></code></dd>
+                </dl>
+            </div>
             <div class="modal-actions">
                 <button class="btn btn-ghost" id="keyCopyBtn">复制</button>
                 <button class="btn btn-primary" id="keyCreatedOk">我已保存</button>
@@ -242,11 +363,13 @@
     <div class="modal-overlay" id="pairCreatedOverlay">
         <div class="modal">
             <h3>配对码已生成</h3>
-            <p>在客户端的「连接组织」页面粘贴此配对码，提交后等待管理员批准。配对码仅展示一次。</p>
+            <p>在客户端的「连接组织」页面粘贴此配对码，验证通过后按账号设置自动接入或等待审批。配对码仅展示一次。</p>
+            <div class="pair-organization"><span>组织地址</span><code id="pairCreatedOrganization"></code></div>
             <div class="key-plaintext" id="pairCreatedValue"></div>
+            <p class="form-hint" id="pairCreatedExpiry"></p>
             <details><summary>命令行接入方式</summary><div class="key-plaintext" id="pairCreatedCmd"></div><button class="btn btn-ghost" id="pairCommandCopy">复制命令</button></details>
             <div class="modal-actions">
-                <button class="btn btn-primary" id="pairCopyBtn">复制配对码</button>
+                <button class="btn btn-primary" id="pairCopyBtn">复制接入信息</button>
                 <button class="btn btn-ghost" id="pairCreatedOk">完成</button>
             </div>
         </div>
@@ -254,7 +377,7 @@
 
     <div class="modal-overlay" id="reassignOverlay">
         <div class="modal">
-            <h3>转移 智能体 归属</h3>
+            <h3>转移智能体归属</h3>
             <p id="reassignText"></p>
             <select id="reassignOwner"></select>
             <div class="modal-actions">
@@ -288,6 +411,7 @@
                     <option value="web">web · 产品网页（打开网址）</option>
                     <option value="app">app · 独立应用（本机路径）</option>
                 </select>
+                <p class="form-hint">连接方式用于终端托管或打开产品。原生直连由智能体主动连接网关，品牌登记可选 ws 并留空本地服务地址。</p>
             </div>
             <div class="form-field" id="brandLaunchCmdField">
                 <label>启动命令（可选）</label>
@@ -315,7 +439,7 @@
     <div class="modal-overlay" id="pkgManifestOverlay">
         <div class="modal" style="width:560px">
             <h3 id="pkgManifestTitle">编辑 manifest</h3>
-            <p style="font-size:12.5px;color:var(--text-tertiary)">brand / version 是目录身份不可改；其余字段编辑后对全体终端生效（安装时以服务端为准）</p>
+            <p style="font-size:12.5px;color:var(--text-tertiary)">brand / version 是目录身份不可改；其余字段编辑后对所有客户端生效（安装时以服务端为准）</p>
             <div class="form-field">
                 <label>manifest.json</label>
                 <textarea id="pkgManifestInput" rows="16" spellcheck="false" style="font-family:var(--mono);font-size:12.5px"></textarea>
@@ -331,7 +455,7 @@
         <div class="modal">
             <h3>添加智能体</h3>
             <div class="form-field">
-                <label>Connector</label>
+                <label>设备</label>
                 <select id="assignConnector"></select>
             </div>
             <div class="form-field">
@@ -364,7 +488,7 @@
                 location.replace('/');
                 return;
             }
-            // 普通用户可用：我的智能体 / 品牌目录（只读）/ 设备密钥 / 配对码；概览、用户管理、审批类仅 admin
+            // 普通用户可用我的智能体、只读品牌目录及接入凭证。管理与审批仅限管理员。
             const isAdmin = me.role === 'admin';
 
             const themeMode = stored.settings?.themeMode || 'auto';
@@ -432,6 +556,11 @@
              'adminUserPrev', 'adminUserNext', 'adminAgentOwner', 'adminAgentStatus', 'adminAgentSearch',
              'adminAgentRows', 'adminAgentEmpty', 'adminAgentPagerInfo', 'adminAgentPrev', 'adminAgentNext',
              'adminKeyOwner', 'adminNewKeyName', 'adminCreateKeyBtn', 'adminKeyRows', 'adminKeyEmpty',
+             'adminKeyForm', 'adminKeyFields', 'adminKeyTarget', 'adminKeyBrandFixed', 'adminKeyBrandName', 'adminKeyBrandID',
+             'adminKeyAgentTab', 'adminKeyDeviceTab', 'keyAgentPanel', 'keyDevicePanel', 'adminKeyOwnerField', 'adminKeyListTitle',
+             'adminKeyGateway', 'adminKeyGatewayCopy', 'adminKeyLegacy', 'adminKeyLegacyForm', 'adminKeyLegacyFields', 'adminKeyLegacyName', 'adminKeyLegacyCreate',
+             'keyCreatedTitle', 'keyCreatedAgent', 'keyCreatedReference', 'keyCreatedID', 'keyCreatedBrand', 'keyCreatedBrandID', 'keyCreatedGateway', 'keyCreatedGatewayCopy',
+             'adminKeyIDField', 'adminKeyAgentID', 'adminKeyBrandField', 'adminKeyBrand', 'adminKeyHint', 'adminKeyRetry', 'keyCreatedHint',
              'adminCreateBrandBtn', 'adminBrandRows', 'adminBrandEmpty',
              'adminRegisterAgentBtn',
              'navAgentsPending', 'pendingConnBlock', 'pendingConnCount', 'pendingConnRefresh', 'pendingConnRows',
@@ -447,6 +576,22 @@
              'assignOverlay', 'assignConnector', 'assignBrand', 'assignName', 'assignCancel', 'assignOk',
              'adminPageOverview', 'adminPageUsers', 'adminPageAgents', 'adminPageBrands', 'adminPageKeys'
             ].forEach(id => { els[id] = document.getElementById(id); });
+
+            // Keep column labels with each value when tables stack into cards on small screens.
+            document.querySelectorAll('.admin-table').forEach(table => {
+                table.setAttribute('role', 'table');
+                table.querySelector('thead tr').setAttribute('role', 'row');
+                table.tBodies[0].setAttribute('role', 'rowgroup');
+                const labels = [...table.querySelectorAll('thead th')].map(header => {
+                    header.setAttribute('role', 'columnheader'); return header.textContent.trim();
+                });
+                const annotateRows = () => table.querySelectorAll('tbody tr').forEach(row => {
+                    row.setAttribute('role', 'row');
+                    [...row.cells].forEach((cell, index) => { cell.dataset.label = labels[index] || ''; cell.setAttribute('role', 'cell'); });
+                });
+                new MutationObserver(annotateRows).observe(table.tBodies[0], { childList: true });
+                annotateRows();
+            });
 
             function setConnectionStatus(status, text) {
                 els.connectionDot.className = 'conn-dot ' + status;
@@ -468,11 +613,15 @@
             }
 
             let modalResolve = null;
-            function confirmModal(title, text, okLabel) {
+            const overlayReturnFocus = new WeakMap();
+            function confirmModal(title, text, okLabel, invoker = document.activeElement, primary = false) {
                 if (modalResolve) return Promise.resolve(false);
                 els.modalTitle.textContent = title;
                 els.modalText.textContent = text;
                 els.modalOk.textContent = okLabel || '确定';
+                els.modalOk.classList.toggle('btn-primary', primary);
+                els.modalOk.classList.toggle('btn-danger-ghost', !primary);
+                overlayReturnFocus.set(els.modalOverlay, invoker);
                 els.modalOverlay.classList.add('open');
                 return new Promise(resolve => { modalResolve = resolve; });
             }
@@ -570,6 +719,8 @@
             function handleMessage(msg) {
                 if (msg.method === 'admin.agentList' || msg.method === 'admin.agent.event') {
                     scheduleReload();
+                } else if (msg.method === 'directory.changed') {
+                    if (currentTab === 'directory' && isAdmin) directoryController?.scheduleRefresh();
                 } else if (!msg.method && msg.id && (msg.error || msg.result !== undefined)) {
                     const rpc = pendingRpc.get(msg.id);
                     if (!rpc) return;
@@ -598,9 +749,27 @@
                 try { await navigator.clipboard.writeText(location.origin); showToast('组织地址已复制', 'success'); }
                 catch { showToast('复制未成功，可直接选中地址手动复制', 'warning'); }
             };
-            document.getElementById('connectGenerateCode').onclick = () => els.adminCreatePairBtn.click();
+            document.getElementById('connectGenerateCode').onclick = () => createPairingCode(document.getElementById('connectPairLifetime').value);
             document.getElementById('connectViewDevices').onclick = () => switchTab('agents');
             const availableTabs = ['connect','overview','users','agents','brands','keys'];
+            let directoryController;
+            if (isAdmin) {
+                availableTabs.push('directory');
+                document.querySelector('[data-tab="directory"]').hidden = false;
+                document.getElementById('adminPageDirectory').hidden = false;
+                document.getElementById('directoryRefresh').onclick = loadDirectory;
+            }
+            async function loadDirectory() {
+                if (!isAdmin || currentTab !== 'directory' || !wsReady()) return;
+                try {
+                    const { createAdminDirectory } = await import('/static/admin-directory.js');
+                    if (currentTab !== 'directory' || !wsReady()) return;
+                    directoryController ??= createAdminDirectory({ rpcCall, showToast, confirmModal, isActive: () => currentTab === 'directory' && wsReady() });
+                    await directoryController.refresh();
+                } catch (error) {
+                    document.getElementById('directoryStatus').textContent = '通讯录加载失败，请刷新重试。';
+                }
+            }
             let currentTab = availableTabs.includes(location.hash.slice(1)) ? location.hash.slice(1) : isAdmin ? 'overview' : 'agents';
             let overviewTimer = null;
             let overviewLoading = false;
@@ -618,7 +787,7 @@
                     if (b.dataset.tab === tab) b.setAttribute('aria-current','page'); else b.removeAttribute('aria-current');
                 });
                 document.querySelectorAll('.admin-page').forEach(p => p.classList.remove('active'));
-                const pages = { connect: document.getElementById('adminPageConnect'), overview: els.adminPageOverview, users: els.adminPageUsers, agents: els.adminPageAgents, brands: els.adminPageBrands, keys: els.adminPageKeys };
+                const pages = { connect: document.getElementById('adminPageConnect'), overview: els.adminPageOverview, users: els.adminPageUsers, directory: document.getElementById('adminPageDirectory'), agents: els.adminPageAgents, brands: els.adminPageBrands, keys: els.adminPageKeys };
                 if (pages[tab]) pages[tab].classList.add('active');
                 if (overviewTimer) { clearInterval(overviewTimer); overviewTimer = null; }
                 if (!wsReady()) return;
@@ -629,6 +798,8 @@
                     }, 30_000);
                 } else if (tab === 'users') {
                     ensureOwnerOptions(); loadUsers();
+                } else if (tab === 'directory') {
+                    loadDirectory();
                 } else if (tab === 'agents') {
                     if (isAdmin) { ensureOwnerOptions(); loadPendingConnectors(); }
                     loadAgents();
@@ -637,7 +808,7 @@
                     if (isAdmin) loadPackages();
                 } else if (tab === 'keys') {
                     if (isAdmin) ensureOwnerOptions();
-                    loadKeys(); loadPairingCodes();
+                    switchKeyView(keyView);
                 }
             }
 
@@ -649,11 +820,18 @@
                 document.getElementById('refreshOverview').disabled = true;
                 document.getElementById('overviewStatus').textContent = '正在更新运行状态…';
                 try {
-                    const r = await rpcCall('admin.overview', {});
+                    const [summary, pending, offline] = await Promise.allSettled([
+                        rpcCall('admin.overview', {}),
+                        rpcCall('connector.pending.list', {}),
+                        rpcCall('agent.list', { status: 'offline', limit: 1, offset: 0 })
+                    ]);
+                    renderOverviewAttention(pending, offline);
+                    if (summary.status !== 'fulfilled') throw summary.reason;
+                    const r = summary.value;
                     const cards = [
                         { icon: ICONS.users,  label: '用户总数',   value: r.users_total,     sub: '' },
                         { icon: ICONS.agent,  label: '智能体总数', value: r.agents_total,    sub: '在线 ' + (r.agents_online ?? '—') },
-                        { icon: ICONS.conn,   label: '页面连接',   value: r.users_connected, sub: '' },
+                        { icon: ICONS.conn,   label: '在线用户页面', value: r.users_connected, sub: '' },
                         { icon: ICONS.task,   label: '进行中任务', value: r.tasks_active,    sub: '' },
                     ];
                     els.overviewCards.innerHTML = cards.map(c =>
@@ -666,9 +844,32 @@
                                 '</div>' +
                             '</div>' +
                         '</div>').join('');
-                    document.getElementById('overviewStatus').textContent = '更新于 ' + new Date().toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' }) + ' · 每 30 秒自动刷新';
+                    document.getElementById('overviewStatus').textContent = '更新于 ' + new Date().toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' }) + ' · 每 30 秒自动刷新' + ([pending, offline].some(item => item.status === 'rejected') ? ' · 部分待处理状态加载失败' : '');
                 } catch (e) { document.getElementById('overviewStatus').textContent = '更新失败，已保留上次数据。请点击「刷新状态」重试。'; }
                 finally { overviewLoading = false; document.getElementById('refreshOverview').disabled = false; }
+            }
+
+            function renderOverviewAttention(pending, offline) {
+                const pendingCount = pending.status === 'fulfilled' ? (pending.value.connectors || []).length : null;
+                const offlineCount = offline.status === 'fulfilled' ? offline.value.total : null;
+                const items = [
+                    { kind: 'pending', count: pendingCount, title: '待审批设备', hint: '核对设备和所有者后批准接入', action: '去审批' },
+                    { kind: 'offline', count: offlineCount, title: '离线智能体', hint: '检查设备连接与客户端运行状态', action: '查看离线智能体' }
+                ];
+                document.getElementById('overviewAttention').innerHTML = items.map(item =>
+                    '<div class="attention-row"><div><strong>' + item.title + (item.count == null ? '' : ' · ' + item.count) + '</strong><span>' + (item.count == null ? '加载失败，请刷新状态重试' : item.count === 0 ? '当前没有' + item.title : item.hint) + '</span></div>' +
+                    (item.count > 0 ? '<button class="btn btn-ghost" data-attention="' + item.kind + '">' + item.action + '</button>' : '') + '</div>').join('');
+                document.querySelectorAll('[data-attention]').forEach(button => button.onclick = () => {
+                    agentsState.status = button.dataset.attention === 'offline' ? 'offline' : '';
+                    agentsState.query = ''; agentsState.owner = ''; agentsState.page = 0;
+                    els.adminAgentStatus.value = agentsState.status;
+                    els.adminAgentSearch.value = ''; els.adminAgentOwner.value = '';
+                    switchTab('agents');
+                });
+                if (pendingCount != null) {
+                    els.navAgentsPending.style.display = pendingCount ? '' : 'none';
+                    els.navAgentsPending.textContent = pendingCount;
+                }
             }
 
             /* ---------- 用户下拉 / 名字映射 ---------- */
@@ -726,9 +927,46 @@
                 passwordField.value = passwordConfirmation.value = '';
             });
 
+            const deleteUserDialog = document.getElementById('deleteUserDialog');
+            const deleteUserConfirmation = document.getElementById('deleteUserConfirmation');
+            const deleteUserSubmit = document.getElementById('deleteUserSubmit');
+            let deleteUserResolver = null, deleteUserName = '', deleteUserConfirmed = false, deleteUserInvoker = null;
+            function askDeleteUser(name, invoker = document.activeElement) {
+                if (deleteUserResolver) return Promise.resolve(false);
+                deleteUserInvoker = invoker;
+                deleteUserName = name; deleteUserConfirmed = false;
+                deleteUserConfirmation.value = ''; deleteUserSubmit.disabled = true;
+                document.getElementById('deleteUserImpact').textContent = '永久删除「' + name + '」及其名下的智能体、会话、消息、接入凭证、配对码、群组和备注名，同时删除与该用户的私聊记录，双方都将无法查看。所有在线连接将立即断开，此操作无法恢复。若只需暂停访问，可改用“禁用”。';
+                deleteUserDialog.showModal();
+                return new Promise(resolve => { deleteUserResolver = resolve; });
+            }
+            deleteUserConfirmation.oninput = () => { deleteUserSubmit.disabled = deleteUserConfirmation.value !== deleteUserName; };
+            document.getElementById('deleteUserCancel').onclick = () => deleteUserDialog.close();
+            document.getElementById('deleteUserForm').onsubmit = event => {
+                event.preventDefault();
+                if (deleteUserConfirmation.value !== deleteUserName) return;
+                deleteUserConfirmed = true; deleteUserDialog.close();
+            };
+            deleteUserDialog.addEventListener('close', () => {
+                if (deleteUserInvoker?.isConnected && !deleteUserInvoker.disabled) deleteUserInvoker.focus({ preventScroll: true });
+                deleteUserInvoker = null;
+                deleteUserResolver?.(deleteUserConfirmed);
+                deleteUserResolver = null; deleteUserName = ''; deleteUserConfirmation.value = ''; deleteUserSubmit.disabled = true;
+            });
+
             const usersState = { query: '', page: 0, limit: 20, total: 0 };
 
-            async function loadUsers() {
+            function restoreUserActionFocus(previous) {
+                if (!previous || !els.adminPageUsers.classList.contains('active')) return;
+                const buttons = [...els.adminUserRows.querySelectorAll('button[data-act]')];
+                const exact = buttons.find(button => button.dataset.id === previous.id && button.dataset.act === previous.act);
+                const rows = [...els.adminUserRows.rows];
+                const nextRow = rows[Math.min(previous.rowIndex, rows.length - 1)];
+                const target = exact || nextRow?.querySelector('button') || els.adminUserSearch;
+                target?.focus({ preventScroll: true });
+            }
+
+            async function loadUsers(restoreFocus) {
                 if (!wsReady()) return;
                 try {
                     const r = await rpcCall('user.list', {
@@ -738,6 +976,7 @@
                     });
                     usersState.total = r.total || 0;
                     renderUsers(r.users || []);
+                    restoreUserActionFocus(restoreFocus);
                 } catch (e) {
                     showToast('加载用户失败：' + (e.message || e), 'error');
                 }
@@ -765,41 +1004,51 @@
                         '</div></td></tr>';
                 }).join('');
                 els.adminUserRows.querySelectorAll('button').forEach(btn => {
+                    let actionPending = false;
                     btn.onclick = async () => {
-                        if (btn.disabled) return;
-                        btn.disabled = true;
+                        if (btn.disabled || actionPending) return;
+                        actionPending = true;
                         const id = btn.dataset.id;
+                        const restoreFocus = { id, act: btn.dataset.act, rowIndex: [...els.adminUserRows.rows].indexOf(btn.closest('tr')) };
+                        const mutate = async (method, params) => { btn.disabled = true; await rpcCall(method, params); };
                         try {
                             if (btn.dataset.act === 'role') {
                                 const toAdmin = btn.dataset.role !== 'admin';
                                 const ok = await confirmModal('调整角色',
-                                    toAdmin ? '将该用户提升为管理员？其现有连接会被踢线刷新权限。' : '将该管理员降为普通用户？其现有连接会被踢线刷新权限。',
-                                    toAdmin ? '设为管理员' : '降为用户');
+                                    toAdmin ? '将该用户提升为管理员？其现有连接将断开以刷新权限。' : '将该管理员降为普通用户？其现有连接将断开，名下已发布的数字员工也将撤回。',
+                                    toAdmin ? '设为管理员' : '降为用户', btn);
                                 if (!ok) return;
-                                await rpcCall('user.set_role', { id, role: toAdmin ? 'admin' : 'user' });
+                                await mutate('user.set_role', { id, role: toAdmin ? 'admin' : 'user' });
                                 showToast('角色已调整', 'success');
                             } else if (btn.dataset.act === 'toggle') {
                                 const disabling = btn.dataset.disabled !== '1';
-                                await rpcCall('user.disable', { id, disabled: disabling });
+                                const name = users.find(user => user.id === id)?.name || id;
+                                if (disabling && !await confirmModal('禁用用户', '禁用「' + name + '」？其所有页面与设备连接将立即断开，账号可随时重新启用。' +
+                                    (users.find(u => u.id === id)?.role === 'admin' ? '名下已发布的数字员工将撤回，启用账号后需重新发布。' : ''), '禁用用户', btn)) return;
+                                await mutate('user.disable', { id, disabled: disabling });
                                 showToast(disabling ? '已禁用' : '已启用', 'success');
                             } else if (btn.dataset.act === 'delete') {
-                                const ok = await confirmModal('删除用户',
-                                    '删除用户「' + btn.dataset.name + '」？其名下 智能体、会话、消息、设备密钥、配对码、群组、备注名将一并清除，在线连接立即踢线。此操作不可恢复。',
-                                    '删除');
+                                const ok = await askDeleteUser(btn.dataset.name, btn);
                                 if (!ok) return;
-                                await rpcCall('user.delete', { id });
+                                await mutate('user.delete', { id });
                                 showToast('用户已删除', 'success');
                             } else {
                                 const pwd = await askNewPassword(btn.closest('tr').querySelector('.cell-main')?.textContent || '所选用户');
                                 if (!pwd) return;
                                 if (pwd.length < 6) { showToast('密码至少 6 位', 'warning'); return; }
-                                await rpcCall('user.reset_password', { id, password: pwd });
+                                await mutate('user.reset_password', { id, password: pwd });
                                 showToast('密码已重置', 'success');
                             }
-                            loadUsers();
+                            await loadUsers(restoreFocus);
                         } catch (e) {
                             showToast('操作失败：' + (e.message || e), 'error');
-                        } finally { if (btn.isConnected) btn.disabled = false; }
+                        } finally {
+                            actionPending = false;
+                            if (btn.isConnected) {
+                                btn.disabled = false;
+                                if (els.adminPageUsers.classList.contains('active')) btn.focus({ preventScroll: true });
+                            }
+                        }
                     };
                 });
                 const pages = Math.max(1, Math.ceil(usersState.total / usersState.limit));
@@ -825,7 +1074,7 @@
                     agentsState.total = r.total || 0;
                     renderAgents(r.agents || []);
                 } catch (e) {
-                    showToast('加载 智能体 失败：' + (e.message || e), 'error');
+                    showToast('加载智能体失败：' + (e.message || e), 'error');
                 }
             }
 
@@ -834,6 +1083,12 @@
                 if (!a.online) return '<span class="chip">离线</span>';
                 if (a.status === 'busy') return '<span class="chip amber">忙碌</span>';
                 return '<span class="chip green">在线</span>';
+            }
+
+            function agentTaskImpact(agent) {
+                return agent.status === 'busy' || agent.busy
+                    ? '当前有任务正在执行，此操作会中断任务。'
+                    : '如果此时正在执行任务，任务会被中断。';
             }
 
             function renderAgents(agents) {
@@ -854,20 +1109,22 @@
                     '<td>' + relativeTime(a.last_seen) + '</td>' +
                     '<td><div class="row-actions">' +
                     (isAdmin && a.approval_status === 'pending'
-                        ? '<button data-act="approve" data-id="' + escapeAttr(a.id) + '">批准</button>' +
+                        ? '<button class="row-primary" data-act="approve" data-id="' + escapeAttr(a.id) + '">批准</button>' +
                           '<button data-act="reject" data-id="' + escapeAttr(a.id) + '" class="danger">拒绝</button>'
                         : '') +
                     (a.connector_id ? '<button data-act="restart" data-id="' + escapeAttr(a.id) + '">重启</button>' +
                       '<button data-act="remove" data-id="' + escapeAttr(a.id) + '" class="danger">移除</button>' : '') +
                     (isAdmin ? '<button data-act="reassign" data-id="' + escapeAttr(a.id) + '">转移归属</button>' : '') +
-                    (isAdmin && a.online ? '<button data-act="disconnect" data-id="' + escapeAttr(a.id) + '" class="danger">断开连接</button>' : '') +
+                    (isAdmin && a.online && !a.connector_id ? '<button data-act="disconnect" data-id="' + escapeAttr(a.id) + '" class="danger">断开连接</button>' : '') +
                     '</div></td></tr>').join('');
                 els.adminAgentRows.querySelectorAll('button').forEach(btn => {
                     btn.onclick = async () => {
                         const id = btn.dataset.id;
                         const act = btn.dataset.act;
+                        const agent = agents.find(item => item.id === id) || { id };
+                        const name = agent.name || id;
                         if (act === 'disconnect') {
-                            const ok = await confirmModal('断开连接', '强制断开 智能体 ' + id + ' 的当前连接？（客户端通常会自动重连）', '断开');
+                            const ok = await confirmModal('断开连接', '断开「' + name + '」的当前连接？' + agentTaskImpact(agent) + '客户端通常会自动重连。', '断开');
                             if (!ok) return;
                             try {
                                 await rpcCall('agent.disconnect', { agent_id: id });
@@ -885,7 +1142,7 @@
                                 showToast('批准失败：' + (e.message || e), 'error');
                             }
                         } else if (act === 'reject') {
-                            const ok = await confirmModal('拒绝注册', '拒绝 智能体 ' + id + ' 的注册申请？', '拒绝');
+                            const ok = await confirmModal('拒绝注册', '拒绝「' + name + '」的注册申请？', '拒绝');
                             if (!ok) return;
                             try {
                                 await rpcCall('agent.reject', { agent_id: id });
@@ -895,7 +1152,7 @@
                                 showToast('拒绝失败：' + (e.message || e), 'error');
                             }
                         } else if (act === 'restart') {
-                            const ok = await confirmModal('重启 智能体', '重启 智能体 ' + id + ' 的本地服务进程？agent_id 与会话历史保留。', '重启');
+                            const ok = await confirmModal('重启智能体', '重启「' + name + '」的本地服务？' + agentTaskImpact(agent) + '智能体标识和会话历史将保留。', '重启');
                             if (!ok) return;
                             try {
                                 await rpcCall('agent.restart', { agent_id: id });
@@ -904,7 +1161,7 @@
                                 showToast('重启失败：' + (e.message || e), 'error');
                             }
                         } else if (act === 'remove') {
-                            const ok = await confirmModal('移除 智能体', '将 智能体 ' + id + ' 从 Connector 上移除？移除后需重新注册。', '移除');
+                            const ok = await confirmModal('移除智能体', '从设备上移除「' + name + '」？' + agentTaskImpact(agent) + '移除后需重新添加才能使用。', '移除');
                             if (!ok) return;
                             try {
                                 await rpcCall('agent.remove', { agent_id: id });
@@ -928,7 +1185,7 @@
             function openReassign(agentID) {
                 if (usersCache.length === 0) { showToast('用户列表未加载，请稍候重试', 'warning'); return; }
                 reassignAgentID = agentID;
-                els.reassignText.textContent = '将 ' + agentID + ' 的所有权转移给：';
+                els.reassignText.textContent = '选择「' + agentID + '」的新所有者。若该智能体已发布为数字员工，转移归属后将自动撤回。';
                 els.reassignOwner.innerHTML = usersCache.map(u =>
                     '<option value="' + u.id + '">' + escapeHtml(u.name) + '</option>').join('');
                 els.reassignOverlay.classList.add('open');
@@ -939,68 +1196,90 @@
                     const [cr, br] = await Promise.all([rpcCall('connector.list', {}), rpcCall('brand.list', {})]);
                     const connectors = cr.connectors || [];
                     const brands = (br.brands || []).filter(b => !b.disabled);
-                    if (!connectors.length) { showToast('当前没有在线 Connector，无法添加智能体', 'warning'); return; }
-                    if (!brands.length) { showToast('没有可用品牌，请先在品牌管理中创建', 'warning'); return; }
+                    if (!connectors.length) { showToast('当前没有在线设备，无法添加智能体', 'warning'); return; }
+                    if (!brands.length) { showToast('没有可用品牌，请先在品牌与安装包中创建', 'warning'); return; }
                     els.assignConnector.innerHTML = connectors.map(c =>
                         '<option value="' + escapeAttr(c.id) + '">' + escapeHtml(c.id) +
                         '（' + (c.platform && c.platform.os ? escapeHtml(c.platform.os) + ' · ' : '') +
-                        (c.agents != null ? c.agents : 0) + ' 个 智能体）</option>').join('');
+                        (c.agents != null ? c.agents : 0) + ' 个智能体）</option>').join('');
                     els.assignBrand.innerHTML = brands.map(b =>
                         '<option value="' + escapeAttr(b.id) + '">' + escapeHtml(b.name) + '</option>').join('');
                     els.assignName.value = '';
                     els.assignOverlay.classList.add('open');
                 } catch (e) {
-                    showToast('加载 Connector / 品牌失败：' + (e.message || e), 'error');
+                    showToast('加载设备或品牌失败：' + (e.message || e), 'error');
                 }
             }
 
-            /* ---------- 待接入 Connector 审批 ---------- */
+            /* ---------- 待审批设备 审批 ---------- */
 
+            let pendingConnGeneration = 0;
             async function loadPendingConnectors() {
-                if (!wsReady()) return;
+                if (!isAdmin || !wsReady()) return;
+                const request = ++pendingConnGeneration;
+                els.pendingConnBlock.style.display = '';
+                els.pendingConnRefresh.disabled = true;
                 try {
                     const r = await rpcCall('connector.pending.list', {});
+                    if (request !== pendingConnGeneration) return;
                     renderPendingConnectors(r.connectors || []);
                 } catch (e) {
-                    showToast('加载待接入 Connector 失败：' + (e.message || e), 'error');
+                    if (request !== pendingConnGeneration) return;
+                    els.pendingConnCount.textContent = '读取失败，请刷新';
+                    showToast('加载待审批设备失败：' + (e.message || e), 'error');
+                } finally {
+                    if (request === pendingConnGeneration) els.pendingConnRefresh.disabled = false;
                 }
             }
 
             function renderPendingConnectors(connectors) {
-                els.pendingConnBlock.style.display = connectors.length ? '' : 'none';
-                els.pendingConnCount.textContent = connectors.length + ' 台待审批';
+                document.getElementById('pendingConnWrap').hidden = connectors.length === 0;
+                els.pendingConnCount.textContent = connectors.length ? connectors.length + ' 台待审批' : '暂无申请';
                 els.navAgentsPending.style.display = connectors.length ? '' : 'none';
                 els.navAgentsPending.textContent = connectors.length;
                 els.pendingConnRows.innerHTML = connectors.map(c =>
                     '<tr>' +
                     '<td><div class="cell-main">' + escapeHtml(c.connector_id) + '</div>' +
+                    (c.request_id ? '<span class="chip accent">设备离线也可审批</span><div class="cell-sub" style="overflow-wrap:anywhere">' + escapeHtml(c.request_id) + '</div>'
+                        : '<span class="chip">需保持在线</span>') +
                     (c.version ? '<div class="cell-sub">v' + escapeHtml(c.version) + '</div>' : '') + '</td>' +
                     '<td>' + escapeHtml(userNameOf(c.owner_id)) + '</td>' +
                     '<td>' + (c.platform && c.platform.os
                         ? '<span class="platform-cell"><span class="platform-ico">' + platformIcon(c.platform.os) + '</span>' + escapeHtml(c.platform.os + (c.platform.arch ? '/' + c.platform.arch : '')) + '</span>'
                         : '—') + '</td>' +
                     '<td><span class="cell-sub">' + escapeHtml(c.ip || '—') + '</span></td>' +
-                    '<td>' + (c.paired_at ? relativeTime(c.paired_at) : '—') + '</td>' +
+                    '<td>' + (c.paired_at ? relativeTime(c.paired_at) : '—') +
+                    (c.expires_at ? '<div class="cell-sub">截止 ' + escapeHtml(new Date(c.expires_at).toLocaleString()) + '</div>' : '') + '</td>' +
                     '<td><div class="row-actions">' +
-                    '<button data-act="approve" data-id="' + escapeAttr(c.connector_id) + '">批准</button>' +
-                    '<button data-act="reject" data-id="' + escapeAttr(c.connector_id) + '" class="danger">拒绝</button>' +
+                    '<button class="row-primary" data-act="approve" data-id="' + escapeAttr(c.connector_id) + '" data-request="' + escapeAttr(c.request_id || '') + '">批准</button>' +
+                    '<button data-act="reject" data-id="' + escapeAttr(c.connector_id) + '" data-request="' + escapeAttr(c.request_id || '') + '" class="danger">拒绝</button>' +
                     '</div></td></tr>').join('');
                 els.pendingConnRows.querySelectorAll('button').forEach(btn => {
                     btn.onclick = async () => {
                         const id = btn.dataset.id;
+                        const requestID = btn.dataset.request;
+                        const params = { connector_id: id, ...(requestID ? { request_id: requestID } : {}) };
+                        if (btn.disabled) return;
+                        const actions = [...btn.closest('tr').querySelectorAll('button')];
                         try {
                             if (btn.dataset.act === 'approve') {
-                                await rpcCall('connector.approve', { connector_id: id });
-                                showToast('已批准，凭证已下发', 'success');
+                                actions.forEach(b => { b.disabled = true; });
+                                await rpcCall('connector.approve', params);
+                                showToast(requestID ? '已批准，设备下次联网时将自动接入' : '已批准，凭证已下发', 'success');
                             } else {
-                                const ok = await confirmModal('拒绝接入', '拒绝 Connector ' + id + ' 的接入申请？（配对码不消耗，可重新发起）', '拒绝');
+                                const ok = await confirmModal('拒绝接入', '拒绝设备「' + id + '」的接入申请？' + (requestID
+                                    ? '重新申请时需使用新的配对码。' : '原配对码仍可在有效期内使用。'), '拒绝');
                                 if (!ok) return;
-                                await rpcCall('connector.reject', { connector_id: id });
+                                actions.forEach(b => { b.disabled = true; });
+                                await rpcCall('connector.reject', params);
                                 showToast('已拒绝', 'success');
                             }
-                            loadPendingConnectors();
+                            await loadPendingConnectors();
                         } catch (e) {
                             showToast('操作失败：' + (e.message || e), 'error');
+                            await loadPendingConnectors();
+                        } finally {
+                            actions.forEach(b => { b.disabled = false; });
                         }
                     };
                 });
@@ -1073,7 +1352,7 @@
                                 showToast(b.disabled ? '已启用' : '已禁用', 'success');
                             } else {
                                 const ok = await confirmModal('删除品牌',
-                                    '删除品牌「' + b.name + '」？已关联该品牌的 智能体 将失去品牌信息。', '删除');
+                                    '删除品牌「' + b.name + '」？已关联该品牌的智能体将失去品牌信息。', '删除');
                                 if (!ok) return;
                                 await rpcCall('brand.delete', { id: b.id });
                                 showToast('已删除', 'success');
@@ -1109,7 +1388,7 @@
                     '<td><div class="cell-sub">' + (e.size ? (e.size / 1048576).toFixed(1) + ' MB' : '—') + '</div>' +
                     '<div class="cell-sub mono" title="' + escapeAttr(e.sha256 || '') + '">' + escapeHtml((e.sha256 || '').slice(0, 16)) + '…</div></td>' +
                     '<td><div class="row-actions">' +
-                    (e.artifact_id ? '<span class="cell-sub">客户端按平台安装</span>' : '<button data-i="' + i + '" data-act="push">推送到终端</button>') +
+                    (e.artifact_id ? '<span class="cell-sub">客户端按平台安装</span>' : '<button data-i="' + i + '" data-act="push">推送更新</button>') +
                     '<button data-i="' + i + '" data-act="edit">编辑 manifest</button>' +
                     '<button data-i="' + i + '" data-act="del" class="danger">删除</button>' +
                     '</div></td></tr>';
@@ -1121,18 +1400,18 @@
                         if (btn.dataset.act === 'edit') openPkgManifest(e);
                         else if (btn.dataset.act === 'push') {
                             const ok = await confirmModal('推送更新',
-                                '把 ' + e.brand + ' ' + e.version + ' 推送给所有在线终端？\n各终端自动执行：纳管安装→升级并切换实例；外部安装→原地更新（备份后换文件重启）。', '推送');
+                                '将 ' + e.brand + ' 更新到 ' + e.version + '，并下发给所有在线设备？\n更新会重启相关智能体。正在执行任务的设备将在任务结束后更新；外部安装会在替换文件前自动备份。\n下发成功仅代表设备收到更新指令；实际结果请在设备的活动记录中查看。', '推送');
                             if (!ok) return;
                             try {
                                 const r = await rpcCall('product.push', { brand: e.brand, version: e.version });
-                                showToast('已推送到 ' + (r.pushed || 0) + ' 个在线 connector（各端日志与产品中心可见结果）', 'success', 6000);
+                                showToast('更新指令已下发到 ' + (r.pushed || 0) + ' 台在线设备；忙碌设备等待任务结束，更新结果请查看各设备的活动记录。', 'success', 6000);
                             } catch (err) {
                                 showToast('推送失败：' + (err.message || err), 'error');
                             }
                         }
                         else {
                             const ok = await confirmModal('删除产品包',
-                                '删除 ' + e.brand + ' ' + e.version + '？终端将不再能看到该版本（已安装的本机副本不受影响）。', '删除');
+                                '删除 ' + e.brand + ' ' + e.version + '？客户端将不再能看到该版本（已安装的本机副本不受影响）。', '删除');
                             if (!ok) return;
                             try {
                                 const r = await fetch('/products/' + encodeURIComponent(e.brand) + '/' + encodeURIComponent(e.version) + (e.artifact_id ? '?artifact=' + encodeURIComponent(e.artifact_id) : ''), {
@@ -1257,9 +1536,171 @@
                 return r.url;
             }
 
-            /* ---------- 设备密钥 ---------- */
+            /* ---------- 接入凭证 ---------- */
 
             let keyOwnerID = ''; // '' = 我自己
+            let keyView = 'agent';
+            let keyListVersion = 0, keyBindingVersion = 0;
+            let keyOptions = null;
+            const AGENT_WS_URL = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/agent';
+            const validDirectID = id => typeof id === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(id) && !Object.hasOwn(Object.prototype, id);
+
+            function switchKeyView(view) {
+                keyView = view;
+                const direct = view === 'agent';
+                els.adminKeyAgentTab.setAttribute('aria-pressed', String(direct));
+                els.adminKeyDeviceTab.setAttribute('aria-pressed', String(!direct));
+                els.keyAgentPanel.hidden = !direct;
+                els.keyDevicePanel.hidden = direct;
+                els.adminKeyLegacy.open = false;
+                els.adminKeyListTitle.textContent = direct ? '已签发的智能体凭证' : '已签发的设备凭证与通用密钥';
+                els.adminKeyEmpty.textContent = direct ? '暂无智能体凭证' : '暂无设备凭证或通用密钥';
+                els.adminKeyRows.innerHTML = '';
+                els.adminKeyEmpty.style.display = 'none';
+                ++keyListVersion;
+                if (!wsReady()) return;
+                loadKeys();
+                if (direct) return loadKeyOptions();
+                return loadPairingCodes();
+            }
+
+            function brandForTarget(target) {
+                const agent = keyOptions.agents.get(target);
+                const brandID = agent?.brand_id;
+                const fixed = brandID ? keyOptions.brands.find(b => b.id === brandID) : undefined;
+                const choose = !brandID && keyOptions.brands.length > 0;
+                let error = '';
+                if (brandID && !fixed) error = '原品牌已删除或不可用。请联系管理员核实品牌，或新建直连实例。';
+                else if (fixed?.disabled) error = '原品牌已禁用。请联系管理员重新启用该品牌。';
+                else if (choose && keyOptions.brands.every(b => b.disabled)) error = '暂无启用的品牌，请联系管理员启用品牌后重新加载。';
+                return { agent, brandID, fixed, choose, error };
+            }
+
+            function updateKeyTarget() {
+                if (!keyOptions) return;
+                const target = els.adminKeyTarget.value;
+                const creating = target === '+new';
+                const { agent, brandID, fixed, choose, error } = brandForTarget(target);
+                els.adminKeyIDField.hidden = !creating;
+                els.adminKeyBrandField.hidden = !target || !choose;
+                els.adminKeyBrandFixed.hidden = !brandID;
+                els.adminKeyBrandName.textContent = fixed?.name || agent?.brand_name || '原品牌不可用';
+                els.adminKeyBrandID.textContent = brandID || '';
+                els.adminCreateKeyBtn.disabled = !target || !!error;
+                els.adminKeyHint.classList.toggle('key-error', !!error);
+                els.adminKeyHint.textContent = !target ? '原实例不可用，请重新选择直连实例。'
+                    : error || (creating ? '实例 ID 可用 1 至 128 位英文字母、数字、点、下划线和连字符。'
+                    : choose ? '此实例尚未绑定品牌。请选择启用的品牌，创建凭证时会补全绑定。'
+                    : '保留当前审批状态。如需轮换，请先验证新凭证，再吊销旧凭证。');
+                els.adminKeyRetry.hidden = !!target && !error;
+            }
+
+            async function loadKeyOptions(reset = false) {
+                const version = ++keyBindingVersion;
+                const owner = keyOwnerID || me.id;
+                const target = reset ? '' : els.adminKeyTarget.value;
+                const selectedBrand = reset ? '' : els.adminKeyBrand.value;
+                keyOptions = null;
+                els.adminKeyTarget.disabled = els.adminCreateKeyBtn.disabled = true;
+                els.adminKeyIDField.hidden = els.adminKeyBrandField.hidden = els.adminKeyBrandFixed.hidden = els.adminKeyRetry.hidden = true;
+                if (reset) {
+                    els.adminKeyTarget.innerHTML = '<option value="">正在加载…</option>';
+                    els.adminKeyAgentID.value = els.adminKeyBrand.value = '';
+                }
+                els.adminKeyHint.classList.remove('key-error');
+                els.adminKeyHint.textContent = '正在加载直连实例和品牌…';
+                try {
+                    // agent.list 单页上限为 200。按凭证归属人查全分页，含待审批和离线实例。
+                    const agents = new Map();
+                    let offset = 0;
+                    do {
+                        const page = await rpcCall('agent.list', { owner_id: owner, limit: 200, offset });
+                        if (version !== keyBindingVersion) return;
+                        for (const a of page.agents) if (a.owner_id === owner) agents.set(a.id, a);
+                        offset += page.agents.length;
+                        if (!page.agents.length || offset >= (page.total || 0)) break;
+                    } while (true);
+                    const { brands } = await rpcCall('brand.list', {});
+                    if (version !== keyBindingVersion) return;
+                    const eligible = [...agents.values()].filter(a => !a.connector_id && validDirectID(a.id)
+                        && (a.approval_status === 'approved' || a.approval_status === 'pending'));
+                    const existing = eligible.map(a => '<option value="' + escapeAttr(a.id) + '">' +
+                        escapeHtml([a.name !== a.id && a.name, a.id, a.brand_name, a.approval_status === 'pending' && '待审批'].filter(Boolean).join(' · ')) + '</option>').join('');
+                    els.adminKeyTarget.innerHTML = '<option value="+new">新建直连实例</option>' +
+                        (existing ? '<optgroup label="已有直连实例">' + existing + '</optgroup>' : '');
+                    els.adminKeyBrand.innerHTML = '<option value="">请选择启用的品牌</option>' + brands.filter(b => !b.disabled)
+                        .map(b => '<option value="' + escapeAttr(b.id) + '">' + escapeHtml(b.name) + '</option>').join('');
+                    keyOptions = { owner, agents, eligible, brands };
+                    els.adminKeyTarget.disabled = false;
+                    els.adminKeyTarget.value = target || '+new';
+                    els.adminKeyBrand.value = brands.some(b => b.id === selectedBrand && !b.disabled) ? selectedBrand : '';
+                    updateKeyTarget();
+                } catch (e) {
+                    if (version !== keyBindingVersion) return;
+                    els.adminKeyHint.textContent = '加载失败，请重试。' + (e.message || e);
+                    els.adminKeyHint.classList.add('key-error');
+                    els.adminKeyRetry.hidden = false;
+                }
+            }
+
+            function buildKeyParams(legacy = false) {
+                const name = (legacy ? els.adminKeyLegacyName : els.adminNewKeyName).value.trim();
+                if (!name) throw new Error(legacy ? '请填写通用密钥备注名' : '请填写凭证备注名');
+                if (els.adminKeyOwner.value !== keyOwnerID) throw new Error('请重新选择凭证归属人');
+                const params = keyOwnerID ? { name, owner_id: keyOwnerID } : { name };
+                if (legacy) {
+                    if (keyView !== 'device' || !els.adminKeyLegacy.open) throw new Error('请从旧版兼容入口创建通用密钥');
+                    return params;
+                }
+                if (keyView !== 'agent' || !keyOptions || keyOptions.owner !== (keyOwnerID || me.id)) throw new Error('请重新加载实例列表');
+                const target = els.adminKeyTarget.value;
+                if (target === '+new') {
+                    const id = els.adminKeyAgentID.value;
+                    if (!validDirectID(id)) throw new Error('请使用 1 至 128 位英文字母、数字、点、下划线或连字符，并避开保留字');
+                    if (keyOptions.agents.has(id)) throw new Error('实例 ID 已存在，请从列表选择已有直连实例或更换 ID');
+                    params.agent_id = id;
+                } else {
+                    if (!keyOptions.eligible.some(a => a.id === target)) throw new Error('请选择可绑定的直连实例');
+                    params.agent_id = target;
+                }
+                const { choose, error } = brandForTarget(target);
+                if (error) throw new Error(error);
+                if (choose) {
+                    const brand = els.adminKeyBrand.value;
+                    if (!keyOptions.brands.some(b => b.id === brand && !b.disabled)) throw new Error('请选择已启用的品牌');
+                    params.brand_id = brand;
+                }
+                return params;
+            }
+
+            function closeKeyCreated() {
+                els.keyCreatedOverlay.classList.remove('open');
+                els.keyCreatedValue.textContent = '';
+            }
+
+            async function copyKeyValue(element, success) {
+                const text = element.textContent;
+                if (!text) return;
+                try {
+                    await navigator.clipboard.writeText(text);
+                } catch {
+                    // 内网 HTTP 页面可能没有 Clipboard API。直接选中已显示的值，不另建凭证副本。
+                    try {
+                        if (element.textContent !== text) return;
+                        const selection = window.getSelection();
+                        const range = document.createRange();
+                        range.selectNodeContents(element);
+                        selection.removeAllRanges();
+                        selection.addRange(range);
+                        if (!document.execCommand('copy')) throw new Error();
+                        selection.removeAllRanges();
+                    } catch {
+                        showToast('浏览器无法复制，请手动选中内容复制。', 'warning');
+                        return;
+                    }
+                }
+                showToast(success, 'success');
+            }
 
             function keyStatusChip(k) {
                 return k.disabled ? '<span class="chip red">已吊销</span>' : '<span class="chip green">有效</span>';
@@ -1267,30 +1708,37 @@
 
             async function loadKeys() {
                 if (!wsReady()) return;
+                const version = ++keyListVersion;
                 try {
                     const r = await rpcCall('device_key.list', keyOwnerID ? { owner_id: keyOwnerID } : {});
-                    renderKeys(r.keys || []);
+                    if (version === keyListVersion) renderKeys(r.keys || []);
                 } catch (e) {
-                    showToast('加载密钥失败：' + (e.message || e), 'error');
+                    if (version === keyListVersion) showToast('加载凭证失败：' + (e.message || e), 'error');
                 }
             }
 
-            function renderKeys(keys) {
+            function renderKeys(all) {
+                const keys = all.filter(k => !!k.agent_id === (keyView === 'agent'));
                 els.adminKeyEmpty.style.display = keys.length ? 'none' : '';
                 els.adminKeyRows.innerHTML = keys.map(k =>
                     '<tr>' +
                     '<td><div class="cell-main">' + escapeHtml(k.name) + '</div>' +
                     '<div class="cell-sub">' + escapeHtml(k.id) + '</div></td>' +
+                    '<td><div class="key-target">' +
+                    (k.agent_id ? '<div class="cell-main">' + escapeHtml(k.agent_id) + '</div>' +
+                        (k.brand_id ? '<div>' + escapeHtml(k.brand_name || '品牌不可用') + '</div><div class="cell-sub">' + escapeHtml(k.brand_id) + '</div>' : '') :
+                        k.connector_id ? '连接器<div class="cell-sub">' + escapeHtml(k.connector_id) + '</div>' : '通用密钥（未绑定）') +
+                    '</div></td>' +
                     '<td>' + formatTime(k.created_at) + '</td>' +
                     '<td>' + (k.last_used_at ? relativeTime(k.last_used_at) : '从未使用') + '</td>' +
                     '<td>' + keyStatusChip(k) + '</td>' +
                     '<td><div class="row-actions">' +
-                    (k.disabled ? '' : '<button data-id="' + k.id + '" data-name="' + escapeAttr(k.name) + '" class="danger">吊销</button>') +
+                    (k.disabled ? '' : '<button data-id="' + escapeAttr(k.id) + '" data-name="' + escapeAttr(k.name) + '" class="danger">吊销</button>') +
                     '</div></td></tr>').join('');
                 els.adminKeyRows.querySelectorAll('button').forEach(btn => {
                     btn.onclick = async () => {
-                        const ok = await confirmModal('吊销密钥',
-                            '吊销后使用该密钥的 智能体 将立即断线且无法重连：' + (btn.dataset.name || btn.dataset.id), '吊销');
+                        const ok = await confirmModal('吊销凭证',
+                            '吊销「' + (btn.dataset.name || btn.dataset.id) + '」后，使用此凭证的连接会立即断开，无法再用此凭证重连。', '吊销');
                         if (!ok) return;
                         try {
                             await rpcCall('device_key.revoke', { id: btn.dataset.id });
@@ -1305,7 +1753,31 @@
 
             /* ---------- 配对码 ---------- */
 
-            const AGENT_WS_URL = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/agent';
+            let pairCreatedExpiresAt = null, pairExpiryTimer = null;
+
+            function pairingTtlParams(raw) {
+                const value = String(raw).trim();
+                if (!value) return {};
+                const seconds = Number(value);
+                if (!/^\d+$/.test(value) || !Number.isSafeInteger(seconds) || seconds <= 0) throw new Error('有效期需为正整数秒数');
+                return { ttl_seconds: seconds };
+            }
+            function pairingExpiryText(expiresAt, now = Date.now()) {
+                if (!Number.isFinite(expiresAt) || expiresAt <= 0) return '未返回有效期，请在配对码列表核对。';
+                const deadline = new Date(expiresAt).toLocaleString([], { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+                const minutes = Math.ceil((expiresAt - now) / 60000);
+                if (minutes <= 0) return '配对码已过期，请关闭后重新生成。';
+                const hours = Math.floor(minutes / 60), remaining = minutes % 60;
+                return '有效期至 ' + deadline + '（剩余 ' + (hours ? hours + ' 小时 ' : '') + remaining + ' 分钟）';
+            }
+            function updatePairingExpiry() {
+                document.getElementById('pairCreatedExpiry').textContent = pairingExpiryText(pairCreatedExpiresAt);
+            }
+            function closePairCreated() {
+                els.pairCreatedOverlay.classList.remove('open');
+                clearInterval(pairExpiryTimer); pairExpiryTimer = null;
+                els.pairCreatedValue.textContent = els.pairCreatedCmd.textContent = '';
+            }
 
             function pairStatusChip(c) {
                 if (c.used_at) return '<span class="chip">已使用</span>';
@@ -1431,45 +1903,91 @@
 
             els.adminKeyOwner.addEventListener('change', () => {
                 keyOwnerID = els.adminKeyOwner.value;
-                loadKeys();
+                ++keyBindingVersion;
+                els.adminKeyTarget.value = els.adminKeyBrand.value = els.adminKeyAgentID.value = '';
+                els.adminKeyLegacyName.value = els.adminNewKeyName.value = '';
+                switchKeyView(keyView);
             });
-            els.adminCreateKeyBtn.addEventListener('click', async () => {
-                const name = els.adminNewKeyName.value.trim();
-                if (!name) { showToast('请填写密钥备注名', 'warning'); return; }
+            els.adminKeyOwnerField.hidden = !isAdmin;
+            els.adminKeyAgentTab.addEventListener('click', () => switchKeyView('agent'));
+            els.adminKeyDeviceTab.addEventListener('click', () => switchKeyView('device'));
+            els.adminKeyGateway.textContent = els.keyCreatedGateway.textContent = AGENT_WS_URL;
+            els.adminKeyGatewayCopy.addEventListener('click', () => copyKeyValue(els.adminKeyGateway, '网关地址已复制'));
+            els.keyCreatedGatewayCopy.addEventListener('click', () => copyKeyValue(els.keyCreatedGateway, '网关地址已复制'));
+            els.adminKeyRetry.addEventListener('click', () => loadKeyOptions());
+            els.adminKeyTarget.addEventListener('change', () => {
+                els.adminKeyBrand.value = '';
+                updateKeyTarget();
+            });
+            els.adminKeyForm.addEventListener('submit', event => createCredential(event, false));
+            els.adminKeyLegacyForm.addEventListener('submit', event => createCredential(event, true));
+            async function createCredential(event, legacy) {
+                event.preventDefault();
+                if (els.adminKeyFields.disabled || (!legacy && els.adminCreateKeyBtn.disabled)) return;
+                let params;
+                try { params = buildKeyParams(legacy); }
+                catch (e) { showToast(e.message, 'warning'); return; }
+                const button = legacy ? els.adminKeyLegacyCreate : els.adminCreateKeyBtn;
+                const existing = legacy ? null : keyOptions.agents.get(params.agent_id);
+                const brandID = params.brand_id || existing?.brand_id;
+                const brandName = brandID && keyOptions.brands.find(b => b.id === brandID)?.name;
+                const prompt = legacy ? '通用密钥不绑定智能体，仅适用于旧版接入。确认创建？'
+                    : '为直连实例「' + params.agent_id + '」创建智能体凭证？' +
+                        (brandName ? '\n品牌为「' + brandName + '」。' : '') +
+                        (existing ? '\n绑定后只接受专属凭证，请替换原有通用密钥或账号凭据。轮换时，请验证新凭证后再吊销旧凭证。' : '');
+                if (!await confirmModal(legacy ? '创建通用密钥' : '创建智能体凭证', prompt, '确认创建', button, true)) return;
+                const fields = [els.adminKeyFields, els.adminKeyLegacyFields, els.adminKeyOwner, els.adminKeyAgentTab, els.adminKeyDeviceTab];
+                fields.forEach(el => { el.disabled = true; });
                 try {
-                    const params = keyOwnerID ? { name, owner_id: keyOwnerID } : { name };
                     const r = await rpcCall('device_key.create', params);
-                    els.adminNewKeyName.value = '';
+                    if ((params.agent_id || null) !== (r.agent_id || null) || typeof r.key !== 'string' || !r.key) {
+                        // 旧网关可能忽略绑定参数，不能把普通密钥当成智能体凭证。
+                        showToast('网关未确认实例绑定，请吊销刚创建的凭证并检查网关版本。', 'error');
+                        loadKeys();
+                        return;
+                    }
+                    els.keyCreatedTitle.textContent = legacy ? '通用密钥已创建' : '智能体凭证已创建';
+                    els.keyCreatedAgent.hidden = els.keyCreatedReference.hidden = legacy;
+                    els.keyCreatedHint.textContent = legacy ? '此密钥仅供旧版接入，不能用于智能体自主通信。'
+                        : (r.approval_status === 'pending' ? '实例待管理员审批，获批后方可通信。' : '') +
+                          '运行时只需以下两项，直连使用 WebSocket。';
+                    els.keyCreatedID.textContent = r.agent_id || '';
+                    els.keyCreatedBrand.textContent = r.brand_name || brandName || (r.brand_id || brandID ? '品牌名称未知' : '未绑定');
+                    els.keyCreatedBrandID.textContent = r.brand_id || brandID || '—';
                     els.keyCreatedValue.textContent = r.key;
+                    overlayReturnFocus.set(els.keyCreatedOverlay, button);
                     els.keyCreatedOverlay.classList.add('open');
+                    if (legacy) els.adminKeyLegacyName.value = '';
+                    else {
+                        els.adminNewKeyName.value = '';
+                        loadKeyOptions(true);
+                    }
                     loadKeys();
                 } catch (e) {
                     showToast('创建失败：' + (e.message || e), 'error');
+                } finally {
+                    fields.forEach(el => { el.disabled = false; });
                 }
-            });
-            els.keyCreatedOk.addEventListener('click', () => els.keyCreatedOverlay.classList.remove('open'));
-            els.keyCopyBtn.addEventListener('click', async () => {
-                try {
-                    await navigator.clipboard.writeText(els.keyCreatedValue.textContent);
-                    showToast('已复制', 'success');
-                } catch { showToast('复制失败，请手动选择复制', 'warning'); }
-            });
+            }
+            els.keyCreatedOk.addEventListener('click', closeKeyCreated);
+            els.keyCopyBtn.addEventListener('click', () => copyKeyValue(els.keyCreatedValue, '凭证已复制'));
 
-            els.adminCreatePairBtn.addEventListener('click', async () => {
+            async function createPairingCode(ttlRaw) {
                 if (els.adminCreatePairBtn.disabled) return;
-                const ttlRaw = els.adminPairTtl.value.trim();
-                const params = {};
-                if (ttlRaw) {
-                    const ttl = parseInt(ttlRaw, 10);
-                    if (!Number.isFinite(ttl) || ttl <= 0) { showToast('有效期需为正整数秒数', 'warning'); return; }
-                    params.ttl_seconds = ttl;
-                }
+                let params;
+                try { params = pairingTtlParams(ttlRaw); }
+                catch (e) { showToast(e.message, 'warning'); return; }
                 els.adminCreatePairBtn.disabled = true;
                 document.getElementById('connectGenerateCode').disabled = true;
                 try {
                     const r = await rpcCall('pairing.create', params);
                     els.adminPairTtl.value = '';
                     els.pairCreatedValue.textContent = r.code;
+                    document.getElementById('pairCreatedOrganization').textContent = location.origin;
+                    pairCreatedExpiresAt = r.expires_at;
+                    updatePairingExpiry();
+                    clearInterval(pairExpiryTimer);
+                    pairExpiryTimer = setInterval(updatePairingExpiry, 30_000);
                     els.pairCreatedCmd.textContent = 'node src/client.ts -pair ' + r.code + ' -gateway ' + AGENT_WS_URL;
                     els.pairCreatedOverlay.classList.add('open');
                     loadPairingCodes();
@@ -1479,12 +1997,18 @@
                     els.adminCreatePairBtn.disabled = false;
                     document.getElementById('connectGenerateCode').disabled = !wsReady();
                 }
+            }
+            const adminPairLifetime = document.getElementById('adminPairLifetime');
+            adminPairLifetime.addEventListener('change', () => {
+                els.adminPairTtl.hidden = adminPairLifetime.value !== 'custom';
+                if (!els.adminPairTtl.hidden) els.adminPairTtl.focus();
             });
-            els.pairCreatedOk.addEventListener('click', () => els.pairCreatedOverlay.classList.remove('open'));
+            els.adminCreatePairBtn.addEventListener('click', () => createPairingCode(adminPairLifetime.value === 'custom' ? els.adminPairTtl.value : adminPairLifetime.value));
+            els.pairCreatedOk.addEventListener('click', closePairCreated);
             els.pairCopyBtn.addEventListener('click', async () => {
                 try {
-                    await navigator.clipboard.writeText(els.pairCreatedValue.textContent);
-                    showToast('已复制', 'success');
+                    await navigator.clipboard.writeText('组织地址：' + location.origin + '\n配对码：' + els.pairCreatedValue.textContent + '\n' + pairingExpiryText(pairCreatedExpiresAt));
+                    showToast('组织地址、配对码和有效期已复制', 'success');
                 } catch { showToast('复制失败，请手动选择复制', 'warning'); }
             });
 
@@ -1494,6 +2018,9 @@
             };
 
             els.pendingConnRefresh.addEventListener('click', loadPendingConnectors);
+            window.addEventListener('focus', () => {
+                if (isAdmin && currentTab === 'agents' && !els.pendingConnRefresh.disabled) loadPendingConnectors();
+            });
 
             els.reassignCancel.addEventListener('click', () => els.reassignOverlay.classList.remove('open'));
             els.reassignOk.addEventListener('click', async () => {
@@ -1564,13 +2091,13 @@
             els.assignOk.addEventListener('click', async () => {
                 const connectorID = els.assignConnector.value;
                 const brandID = els.assignBrand.value;
-                if (!connectorID || !brandID) { showToast('请选择 Connector 和品牌', 'warning'); return; }
+                if (!connectorID || !brandID) { showToast('请选择设备和品牌', 'warning'); return; }
                 const params = { connector_id: connectorID, brand_id: brandID };
                 const name = els.assignName.value.trim();
                 if (name) params.name = name;
                 try {
                     const r = await rpcCall('agent.assign', params);
-                    showToast('智能体 已注册：' + r.agent_id, 'success', 5000);
+                    showToast('智能体已注册：' + r.agent_id, 'success', 5000);
                     els.assignOverlay.classList.remove('open');
                     loadAgents();
                 } catch (e) {
@@ -1595,15 +2122,17 @@
             new MutationObserver(() => {
                 const next = document.querySelector('.modal-overlay.open');
                 if (next && next !== focusedOverlay) {
-                    if (!focusedOverlay) previousFocus = document.activeElement;
+                    if (!focusedOverlay) previousFocus = overlayReturnFocus.get(next) || document.activeElement;
                     focusedOverlay = next;
-                    (next === els.modalOverlay ? els.modalCancel : next === els.pairCreatedOverlay ? els.pairCopyBtn : overlayControls(next)[0])?.focus();
+                    (next === els.modalOverlay ? els.modalCancel : next === els.pairCreatedOverlay ? els.pairCopyBtn :
+                        next === els.keyCreatedOverlay ? els.keyCopyBtn : overlayControls(next)[0])?.focus();
                 } else if (!next && focusedOverlay) {
                     focusedOverlay = null;
-                    if (previousFocus?.isConnected) previousFocus.focus({preventScroll:true});
+                    if (previousFocus?.isConnected && !previousFocus.disabled) previousFocus.focus({preventScroll:true});
                     previousFocus = null;
                 }
             }).observe(document.body,{subtree:true,attributeFilter:['class']});
+            window.addEventListener('pagehide', () => { closeKeyCreated(); closePairCreated(); });
             window.addEventListener('keydown', (e) => {
                 if (e.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Tab' && focusedOverlay) {
@@ -1613,8 +2142,8 @@
                     else if (!e.shiftKey && document.activeElement === items[items.length-1]) { e.preventDefault(); items[0]?.focus(); }
                 }
                 if (e.key === 'Escape') {
-                    els.keyCreatedOverlay.classList.remove('open');
-                    els.pairCreatedOverlay.classList.remove('open');
+                    closeKeyCreated();
+                    closePairCreated();
                     els.reassignOverlay.classList.remove('open');
                     els.brandOverlay.classList.remove('open');
                     els.assignOverlay.classList.remove('open');
@@ -1632,21 +2161,19 @@
                 });
                 document.querySelector('[data-tab="brands"]').lastChild.textContent = '品牌目录';
                 els.adminPageAgents.querySelector('h2').textContent = '我的智能体';
-                els.adminPageAgents.querySelector('.admin-page-desc').textContent = '我名下的 智能体（含离线历史），实时状态优先';
+                els.adminPageAgents.querySelector('.admin-page-desc').textContent = '我名下的智能体（含离线历史），实时状态优先';
                 els.adminAgentOwner.style.display = 'none';
                 els.adminRegisterAgentBtn.style.display = 'none';
                 els.pendingConnBlock.style.display = 'none';
                 els.adminPageBrands.querySelector('h2').textContent = '品牌目录';
-                els.adminPageBrands.querySelector('.admin-page-desc').textContent = '可接入的 智能体 品牌（只读；维护请联系管理员）';
+                els.adminPageBrands.querySelector('.admin-page-desc').textContent = '可接入的智能体品牌（只读；维护请联系管理员）';
                 els.adminCreateBrandBtn.style.display = 'none';
                 // 产品分发仅 admin：整块隐藏
                 els.adminPageBrands.querySelectorAll('h2')[1]?.style.setProperty('display', 'none');
                 els.adminPkgUploadBtn.parentElement.style.display = 'none';
                 els.adminPkgRows.closest('.admin-table-wrap').style.display = 'none';
                 els.adminPageBrands.querySelector('.admin-page-desc:nth-of-type(2)')?.style.setProperty('display', 'none');
-                els.adminKeyOwner.style.display = 'none';
-                els.adminPageKeys.querySelector('.admin-page-desc').insertAdjacentHTML('afterend',
-                    '<p style="font-size:13px;color:var(--text-tertiary);margin:2px 0 10px">配对完成后需管理员审批接入，审批通过后 智能体 才会上线</p>');
+                els.adminKeyOwnerField.hidden = true;
             }
 
             switchTab(currentTab, false);

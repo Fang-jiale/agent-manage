@@ -6,6 +6,7 @@ import type { Db } from "../db.ts";
 import { logger } from "../util.ts";
 import type { Hub } from "./hub.ts";
 import { sendMsg, sendError } from "./hub.ts";
+import { activeGroupTargets } from "./groups.ts";
 import type { AgentConn, UserConn, TaskState, InvocationRecord } from "./types.ts";
 import {
   MAX_GROUP_FANOUT, MAX_PARENT_SUBTASKS_RUNNING, MAX_PARENT_SUBTASKS_TOTAL,
@@ -16,10 +17,21 @@ import {
 
 export async function handleTaskCreate(hub: Hub, user: UserConn, msg: proto.Message): Promise<void> {
   const params = proto.decodeParams<proto.TaskCreateParams>(msg);
+  if (typeof params.task_id !== "string" || !params.task_id || params.task_id.startsWith("peer-")) {
+    sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "invalid or reserved task_id");
+    return;
+  }
+  // Sender identity is reserved for the gateway, including on group paths.
+  if (params.metadata) delete params.metadata.sender;
+  let expectedExistingSession = false;
   // 会话绑定的工作目录注入 metadata.workdir（单 agent / 群聊 / 编排子任务统一经此）；
   // 本地 Agent 自行决定如何使用，不识别则忽略，见 local-agent-interface §6.1
   if (hub.db) {
-    const sess = await hub.db.getSession(user.userID, params.session_id || `${params.task_id}-session`).catch(() => undefined);
+    const sess = await hub.db.getSession(user.userID, params.session_id || `${params.task_id}-session`);
+    if (sess && sess.agent_id !== (params.group_id ? `group:${params.group_id}` : params.agent_id)) {
+      sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "会话与接收对象不匹配"); return;
+    }
+    expectedExistingSession = !!sess;
     if (sess?.workdir) {
       params.metadata = { ...(params.metadata ?? {}), workdir: sess.workdir };
     }
@@ -33,9 +45,23 @@ export async function handleTaskCreate(hub: Hub, user: UserConn, msg: proto.Mess
     sendError(user.ws, msg.id, proto.ERR_AGENT_NOT_FOUND, "agent not found");
     return;
   }
-  if (!hub.canManage(user, agent)) {
+  if (!(await hub.canChat(user, agent))) {
     sendError(user.ws, msg.id, proto.ERR_UNAUTHORIZED, "not authorized to manage this agent");
     return;
+  }
+  const shared = agent.ownerID !== user.userID;
+  if (shared || await hub.db?.getDigitalEmployee(agent.id)) {
+    if (!expectedExistingSession || !params.session_id || params.type !== "chat" ||
+        params.context_id || params.metadata?.workdir || params.metadata?.command) {
+      sendError(user.ws, msg.id, proto.ERR_INVALID_PARAMS, "请在自己的数字员工会话中发送消息"); return;
+    }
+    const sender = await hub.db?.directoryUser(user.userID);
+    if (!sender) { sendError(user.ws, msg.id, proto.ERR_UNAUTHORIZED, "员工身份不可用"); return; }
+    // Only the gateway can assert who is calling a published employee.
+    const { client_message_id, history, attachments } = params.metadata ?? {};
+    params.metadata = { client_message_id, history, attachments, sender: {
+      id: sender.id, employee_id: sender.employee_id, display_name: sender.display_name,
+    } };
   }
   // 待审批 agent 不接任务（仅本地连接可能处于 pending；注册表里的都已批准）
   if (hub.getAgent(params.agent_id ?? "")?.approval === "pending") {
@@ -46,10 +72,16 @@ export async function handleTaskCreate(hub: Hub, user: UserConn, msg: proto.Mess
     sendError(user.ws, msg.id, proto.ERR_RATE_LIMITED, "too many tasks, please slow down");
     return;
   }
-  if (msg.id) hub.trackPendingRequest(msg.id, user, params.task_id);
   const sessionID = params.session_id || `${params.task_id}-session`;
   hub.trackTask(params.task_id, params.agent_id ?? "", user.userID, sessionID);
-  hub.persistUserMessage(params, sessionID, user.userID);
+  const trackedTask = hub.tasks.get(params.task_id);
+  try { await hub.persistUserMessage(params, sessionID, user.userID, expectedExistingSession); }
+  catch (e) { hub.untrackTask(params.task_id); hub.taskBuffers.delete(params.task_id); throw e; }
+  if (hub.tasks.get(params.task_id) !== trackedTask) {
+    sendError(user.ws, msg.id, proto.ERR_TASK_CANCELLED, "task ended before dispatch");
+    return;
+  }
+  if (msg.id) hub.trackPendingRequest(msg.id, user, params.task_id);
 
   hub.forwardToAgent(params.agent_id ?? "", proto.newRequest(msg.id ?? "", proto.METHOD_AGENT_CHAT, {
     task_id: params.task_id,
@@ -123,6 +155,7 @@ export async function buildGroupMetadata(
   sessionID?: string, turnID?: string,
 ): Promise<Record<string, unknown>> {
   const meta: Record<string, unknown> = { ...(base ?? {}) };
+  delete meta.sender; // Group and delegated metadata cannot assert a native peer identity.
   const profiles = await hub.agentProfilesOf(ownerID);
   const nameOf = new Map([...profiles].map(([id, p]) => [id, p.name]));
   const online = await hub.onlineAgentIDs();
@@ -185,7 +218,7 @@ export async function handleAgentTaskInvoke(
     return;
   }
   const parentConn = hub.agents.get(ts.agentID);
-  if (!parentConn || parentConn.ws !== agent.ws) {
+  if (!parentConn || parentConn.ws !== agent.ws || parentConn.ownerID !== ts.ownerID || parentConn.approval !== "approved") {
     sendError(agent.ws, msg.id, proto.ERR_ORCHESTRATION_VIOLATION, "parent task not served by this connection");
     return;
   }
@@ -198,6 +231,10 @@ export async function handleAgentTaskInvoke(
     return;
   }
   const members = await db.listGroupMembers(group.id);
+  if (!members.includes(ts.agentID)) {
+    sendError(agent.ws, msg.id, proto.ERR_ORCHESTRATION_VIOLATION, "caller is no longer a group member");
+    return;
+  }
   // 目标解析：targets[]（批量，去重）或 target_agent_id（单目标），二选一
   const targets = params.targets?.length
     ? [...new Set(params.targets.filter((t) => t !== ""))]
@@ -228,6 +265,24 @@ export async function handleAgentTaskInvoke(
     }
     collect = { quorum: q };
   }
+  const childMeta = await buildGroupMetadata(
+    hub, ts.ownerID, { ...group, delegates }, members, targets, params.metadata, ts.sessionID, params.parent_task_id);
+  // 子任务复用父任务会话：会话绑定的 workdir 同样注入（manager 未显式携带时兜底）
+  const childSession = ts.sessionID
+    ? await db.getSession(ts.ownerID, ts.sessionID).catch(() => undefined)
+    : undefined;
+  if (childSession?.workdir && childMeta.workdir === undefined) {
+    childMeta.workdir = childSession.workdir;
+  }
+  const active = await activeGroupTargets(hub, db, ts.ownerID, group.id, [ts.agentID, ...targets], ts.agentID);
+  if (hub.tasks.get(params.parent_task_id) !== ts) {
+    sendError(agent.ws, msg.id, proto.ERR_TASK_CANCELLED, "parent task ended before dispatch");
+    return;
+  }
+  if (!active.has(ts.agentID) || hub.getAgent(ts.agentID)?.ws !== agent.ws) {
+    sendError(agent.ws, msg.id, proto.ERR_ORCHESTRATION_VIOLATION, "caller no longer authorized to orchestrate");
+    return;
+  }
   const invocationID = params.invocation_id?.trim().slice(0, 128) ?? "";
   // 幂等：同 parent+invocation_id 命中既有记录——仍在跑返回同子任务；已结束重发终态结果。
   // 要重跑请换新 invocation_id。
@@ -250,6 +305,11 @@ export async function handleAgentTaskInvoke(
       return;
     }
   }
+  const unavailable = targets.find(id => !active.has(id));
+  if (unavailable) {
+    sendError(agent.ws, msg.id, proto.ERR_AGENT_NOT_FOUND, `target agent not available: ${unavailable}`);
+    return;
+  }
   // 每父任务并发上限：管理者连发会把目标 agent 打满（限速器按属主记，兜不住单任务）
   let running = 0;
   for (const t of hub.tasks.values()) {
@@ -265,18 +325,6 @@ export async function handleAgentTaskInvoke(
     sendError(agent.ws, msg.id, proto.ERR_ORCHESTRATION_VIOLATION,
       `subtask budget exceeded (max ${MAX_PARENT_SUBTASKS_TOTAL} per parent task)`);
     return;
-  }
-  ts.subtasksDispatched = (ts.subtasksDispatched ?? 0) + targets.length;
-  for (const t of targets) {
-    const target = await hub.resolveAgent(t);
-    if (!target || target.ownerID !== ts.ownerID) {
-      sendError(agent.ws, msg.id, proto.ERR_AGENT_NOT_FOUND, `target agent not found: ${t}`);
-      return;
-    }
-    if (hub.getAgent(t)?.approval === "pending") {
-      sendError(agent.ws, msg.id, proto.ERR_UNAUTHORIZED, `target agent pending approval: ${t}`);
-      return;
-    }
   }
   if (!hub.taskLimiter.allow(ts.ownerID)) {
     sendError(agent.ws, msg.id, proto.ERR_RATE_LIMITED, "too many tasks");
@@ -297,30 +345,18 @@ export async function handleAgentTaskInvoke(
       threadSessions.set(t, sid);
     }
   }
-  // invocation 记录先于派发登记：终态回投（notifySubtaskResult）据此留存/更新与 collect 收割
-  let record: InvocationRecord | undefined;
-  if (invocationID !== "") {
-    let m = ts.invocations;
-    if (!m) {
-      m = new Map();
-      ts.invocations = m;
-    }
-    if (m.size >= MAX_PARENT_INVOCATIONS) m.delete(m.keys().next().value as string); // FIFO 淘汰
-    record = { invocationID, children: [], collect, collected: false };
-    m.set(invocationID, record);
-  }
   const timeoutMs = params.timeout_ms !== undefined
     ? Math.min(Math.max(Math.floor(params.timeout_ms), INVOKE_TIMEOUT_MIN_MS), INVOKE_TIMEOUT_MAX_MS)
     : undefined;
   const policy: "final_only" | "full" = params.context_policy === "full" ? "full" : "final_only";
-  const childMeta = await buildGroupMetadata(
-    hub, ts.ownerID, { ...group, delegates }, members, targets, params.metadata, ts.sessionID, params.parent_task_id);
-  // 子任务复用父任务会话：会话绑定的 workdir 同样注入（manager 未显式携带时兜底）
-  const childSession = ts.sessionID
-    ? await hub.db!.getSession(ts.ownerID, ts.sessionID).catch(() => undefined)
-    : undefined;
-  if (childSession?.workdir && childMeta.workdir === undefined) {
-    childMeta.workdir = childSession.workdir;
+  // 仅对即将派发的任务登记幂等记录，防止失效目标留下空记录。
+  ts.subtasksDispatched = (ts.subtasksDispatched ?? 0) + targets.length;
+  let record: InvocationRecord | undefined;
+  if (invocationID !== "") {
+    const m = ts.invocations ??= new Map();
+    if (m.size >= MAX_PARENT_INVOCATIONS) m.delete(m.keys().next().value as string);
+    record = { invocationID, children: [], collect, collected: false };
+    m.set(invocationID, record);
   }
   const tasks: Array<{ target_agent_id: string; task_id: string; thread_session_id?: string }> = [];
   for (const t of targets) {
@@ -397,28 +433,38 @@ export async function handleGroupTaskCreate(
     return;
   }
   // 离线目标不派发（forwardToAgent 只会静默丢弃）：跳过并在响应中告知
-  const online: string[] = [];
-  const skipped: string[] = [];
-  for (const t of targets) {
-    if (await hub.resolveAgent(t)) online.push(t);
-    else skipped.push(t);
-  }
+  const available = await activeGroupTargets(hub, db, user.userID, group.id, targets);
+  const online = targets.filter(t => available.has(t));
+  const skipped = targets.filter(t => !available.has(t));
   if (online.length === 0) {
     sendError(user.ws, msg.id, proto.ERR_AGENT_NOT_FOUND, `all mentioned agents offline: ${skipped.join(", ")}`);
     return;
   }
   const sessionID = params.session_id || `${params.task_id}-session`;
   // 群会话标识 group:<gid>；一条 user 消息只落一次
-  hub.persistUserMessage({ ...params, agent_id: `group:${group.id}` }, sessionID, user.userID);
-
-  const taskIDs: string[] = [];
-  const groupMeta = await buildGroupMetadata(
-    hub, user.userID, { ...group, delegates: await db.listGroupDelegates(group.id) },
-    members, online, params.metadata, sessionID, params.task_id);
+  const taskIDs = online.map((target, i) => online.length === 1 ? params.task_id : `${params.task_id}#${i}`);
+  online.forEach((target, i) => hub.trackTask(taskIDs[i], target, user.userID, sessionID, { groupID: group.id }));
+  const trackedTasks = new Map(taskIDs.map((id) => [id, hub.tasks.get(id)]));
+  const discard = (id: string) => {
+    if (hub.tasks.get(id) !== trackedTasks.get(id)) return;
+    hub.untrackTask(id);
+    hub.taskBuffers.delete(id);
+  };
+  let groupMeta: Record<string, unknown>, active: Set<string>;
+  try {
+    await hub.persistUserMessage({ ...params, agent_id: `group:${group.id}` }, sessionID, user.userID);
+    groupMeta = await buildGroupMetadata(
+      hub, user.userID, { ...group, delegates: await db.listGroupDelegates(group.id) },
+      members, online, params.metadata, sessionID, params.task_id);
+    active = await activeGroupTargets(hub, db, user.userID, group.id, online);
+  } catch (e) { taskIDs.forEach(discard); throw e; }
+  (groupMeta.group as { mentions: string[] }).mentions = online.filter(t => active.has(t));
+  const dispatched: string[] = [];
   online.forEach((target, i) => {
-    const taskID = online.length === 1 ? params.task_id : `${params.task_id}#${i}`;
-    taskIDs.push(taskID);
-    hub.trackTask(taskID, target, user.userID, sessionID, { groupID: group.id });
+    const taskID = taskIDs[i];
+    if (hub.tasks.get(taskID) !== trackedTasks.get(taskID)) return;
+    if (!active.has(target)) { skipped.push(target); discard(taskID); return; }
+    dispatched.push(taskID);
     hub.forwardToAgent(target, proto.newRequest("", proto.METHOD_AGENT_CHAT, {
       task_id: taskID,
       session_id: sessionID,
@@ -428,11 +474,16 @@ export async function handleGroupTaskCreate(
       metadata: groupMeta,
     } satisfies proto.AgentChatParams));
   });
+  if (!dispatched.length) {
+    if (!active.size) sendError(user.ws, msg.id, proto.ERR_AGENT_NOT_FOUND, "no available group members");
+    else sendError(user.ws, msg.id, proto.ERR_TASK_CANCELLED, "group task ended before dispatch");
+    return;
+  }
   sendMsg(user.ws, proto.newResponse(msg.id ?? "", {
     task_id: params.task_id,
     status: "accepted",
     group_id: group.id,
-    task_ids: taskIDs,
+    task_ids: dispatched,
     ...(skipped.length ? { skipped_offline: skipped } : {}),
   }));
 }
@@ -464,32 +515,12 @@ export async function handleRunList(hub: Hub, user: UserConn, msg: proto.Message
 }
 
 // 群级取消：按基任务 id 收敛 fan-out 派生任务（<tid>#n）与编排子任务（parent 指向本批），
-// 逐个下发 agent.cancel；任务清理仍由 agent 的 done 进度驱动（与单 agent 取消一致）
+// authority 立即持久化取消终态并下发 agent.cancel，不依赖设备端确认。
 export function handleGroupTaskCancel(hub: Hub, user: UserConn, msg: proto.Message, params: proto.TaskCancelParams): void {
-  const prefix = `${params.task_id}#`;
-  const runPrefix = `${params.task_id}:`; // 运行模板步骤：<run-id>:<n>（含其 #m fan-out 派生）
-  const matches: Array<[string, TaskState]> = [];
-  for (const [tid, ts] of hub.tasks) {
-    const inFamily = tid === params.task_id || tid.startsWith(prefix) || tid.startsWith(runPrefix)
-      || (ts.parentTaskID !== undefined && (ts.parentTaskID === params.task_id || ts.parentTaskID.startsWith(prefix)));
-    if (inFamily && (ts.ownerID === user.userID || user.isAdmin)) matches.push([tid, ts]);
-  }
-  for (const [tid, ts] of matches) {
-    hub.finishRun(tid, "cancelled", "user cancelled");
-    // 运行模板步骤的 TaskState 不带 parentTaskID，hub.finishRun 会跳过；
-    // 其 orchestration_runs 行由 executeGroupRun 直接建，这里同样直接收口
-    if (hub.db && tid.startsWith(runPrefix)) {
-      void hub.db.finishRun(tid, "cancelled", "user cancelled", Date.now())
-        .catch((e) => logger.error("run finish failed", { task_id: tid, error: String(e) }));
-    }
-    hub.forwardToAgent(ts.agentID, proto.newNotification(proto.METHOD_AGENT_CANCEL, {
-      task_id: tid,
-      session_id: ts.threadSessionID || ts.sessionID || undefined,
-    } satisfies proto.AgentCancelParams));
-  }
+  hub.cancelTaskFamily(user.userID, params);
   // 根 run 行（run-xxx 本身没有对应 TaskState，不在 matches 里）
   if (hub.db && params.task_id.startsWith("run-")) {
-    void hub.db.finishRun(params.task_id, "cancelled", "user cancelled", Date.now())
+    void hub.db.finishRun(params.task_id, "cancelled", "user cancelled", Date.now(), user.userID)
       .catch((e) => logger.error("run finish failed", { task_id: params.task_id, error: String(e) }));
   }
   sendMsg(user.ws, proto.newResponse(msg.id ?? "", { task_id: params.task_id, status: "cancelling" } satisfies proto.TaskCancelResult));
@@ -499,28 +530,31 @@ export function handleGroupTaskCancel(hub: Hub, user: UserConn, msg: proto.Messa
 export async function handleTaskForward(
   hub: Hub, user: UserConn, msg: proto.Message, method: string,
   params: object, agentID?: string,
-): Promise<void> {
+): Promise<boolean> {
   // 登记 pendingRequest，让 client.ts 的响应能通过 forwardToPendingUser 路由回 browser。
   // task.cancel 通常不期待有意义的响应，但 task.respond 必须把 result 透传回去（rule ③）。
-  if (msg.id) hub.trackPendingRequest(msg.id, user);
   const req = proto.newRequest(msg.id ?? "", method, params);
   const target = agentID ?? (params as { agent_id?: string }).agent_id ?? "";
   if (target !== "") {
     const agent = await hub.resolveAgent(target);
     if (!agent) {
       sendError(user.ws, msg.id, proto.ERR_AGENT_NOT_FOUND, "agent not found");
-      return;
+      return false;
     }
-    if (!hub.canManage(user, agent)) {
+    if (!(await hub.canChat(user, agent))) {
       sendError(user.ws, msg.id, proto.ERR_UNAUTHORIZED, "not authorized to manage this agent");
-      return;
+      return false;
     }
+    if (msg.id) hub.trackPendingRequest(msg.id, user);
     hub.forwardToAgent(target, req);
-    return;
+    return true;
   }
-  for (const id of await hub.resolveOwnerAgentIDs(user.userID)) {
+  const targets = await hub.resolveOwnerAgentIDs(user.userID);
+  if (msg.id && targets.length) hub.trackPendingRequest(msg.id, user);
+  for (const id of targets) {
     hub.forwardToAgent(id, req);
   }
+  return targets.length > 0;
 }
 
 // ---- 声明式运行模板（group.run）：round_robin / debate / pipeline ----
@@ -568,6 +602,7 @@ function expandRunSteps(
       for (const t of targets) {
         if (!members.includes(t)) throw new ProtocolError(-32602, `step ${i}: 非群成员 ${t}`);
       }
+      if (!targets.some(t => online.includes(t))) throw new ProtocolError(proto.ERR_AGENT_NOT_FOUND, `步骤 ${i + 1} 没有可用的群成员`);
       if (typeof s.content !== "string" || s.content.trim() === "") {
         throw new ProtocolError(-32602, `step ${i}: content 不能为空`);
       }
@@ -656,10 +691,8 @@ export async function handleGroupRun(hub: Hub, user: UserConn, msg: proto.Messag
     return;
   }
   const members = await db.listGroupMembers(group.id);
-  const online: string[] = [];
-  for (const m of members) {
-    if (await hub.resolveAgent(m)) online.push(m);
-  }
+  const available = await activeGroupTargets(hub, db, user.userID, group.id, members);
+  const online = members.filter(m => available.has(m));
   let steps: RunStepSpec[];
   try {
     steps = expandRunSteps(params, members, online, group.manager_agent_id);
@@ -686,7 +719,7 @@ export async function handleGroupRun(hub: Hub, user: UserConn, msg: proto.Messag
     await db.createSession({ id: sessionID, owner_id: user.userID, agent_id: `group:${group.id}`, title });
   }
   const runID = `run-${crypto.randomUUID().slice(0, 8)}`;
-  hub.persistUserMessage({
+  await hub.persistUserMessage({
     task_id: runID, session_id: sessionID, group_id: group.id, agent_id: `group:${group.id}`,
     type: "chat", content: `【${params.preset ?? "pipeline"}】${params.topic ?? "自定义流程"}`,
   } as proto.TaskCreateParams, sessionID, user.userID);
@@ -712,6 +745,7 @@ async function executeGroupRun(
   // agent 委派链路（trackTask 不带 parentTaskID，recordRunStart 会跳过），在这里
   // 直接记录/收口，run.list 才能给出模板运行的完整派发树
   const db = hub.db;
+  if (!db) throw new Error("storage not configured");
   const instanceID = hub.bus?.instanceID ?? "local";
   const runStatusOf = (r: { error?: string }): "completed" | "failed" | "timeout" | "cancelled" => {
     if (r.error === undefined || r.error === "") return "completed";
@@ -757,21 +791,29 @@ async function executeGroupRun(
       .replaceAll("{{all}}", renderPrevOutputs(all));
     const meta = await buildGroupMetadata(
       hub, ownerID, group, members, step.targets, params.metadata, sessionID, runID);
+    // Previous steps can take minutes. Never rely on the membership snapshot at run creation.
+    const active = await activeGroupTargets(hub, db, ownerID, group.id, step.targets);
+    const targets = step.targets.filter(target => active.has(target));
+    if (!targets.length) {
+      finishRootRun("failed", `步骤 ${i + 1} 没有可用的群成员，后续步骤中止`);
+      return;
+    }
+    (meta.group as { mentions: string[] }).mentions = targets;
     const ids: string[] = [];
-    step.targets.forEach((target, n) => {
-      const id = step.targets.length === 1 ? `${runID}:${i}` : `${runID}:${i}#${n}`;
+    targets.forEach((target, n) => {
+      const id = targets.length === 1 ? `${runID}:${i}` : `${runID}:${i}#${n}`;
       ids.push(id);
       hub.trackTask(id, target, ownerID, sessionID, { groupID: group.id, timeoutMs: step.timeoutMs });
       hub.forwardToAgent(target, proto.newRequest("", proto.METHOD_AGENT_CHAT, {
         task_id: id, session_id: sessionID, type: "chat", content, metadata: meta,
       } satisfies proto.AgentChatParams));
     });
-    recordStepRuns(ids, step.targets);
-    logger.info("group.run step dispatched", { run_id: runID, step: step.label, targets: step.targets });
+    recordStepRuns(ids, targets);
+    logger.info("group.run step dispatched", { run_id: runID, step: step.label, targets });
     // collect:first = 首个成功即收割其余；all = 等全部
     const results = step.collect === "first" && ids.length > 1
-      ? await waitFirstAndHarvest(hub, ids, step.targets)
-      : await Promise.all(ids.map((id, n) => hub.waitTaskDone(id).then((r) => ({ ...r, target: step.targets[n] }))));
+      ? await waitFirstAndHarvest(hub, ids, targets)
+      : await Promise.all(ids.map((id, n) => hub.waitTaskDone(id).then((r) => ({ ...r, target: targets[n] }))));
     finishStepRuns(ids, results);
     prev = results.map((r) => ({ target: r.target, text: r.text }));
     all.push(...prev);
@@ -819,7 +861,7 @@ async function waitFirstAndHarvest(
       hub.forwardToAgent(ts.agentID, proto.newNotification(proto.METHOD_AGENT_CANCEL, {
         task_id: id, session_id: ts.sessionID || undefined,
       } satisfies proto.AgentCancelParams));
-      hub.untrackTask(id); // 未决任务直接回收（模板步骤无 run 行/子任务回投）
+      hub.untrackTask(id, true); // 未决任务直接回收（模板步骤无 run 行/子任务回投）
       hub.flushTaskBuffer(id, "cancelled: collect condition met");
     }
     results.set(n, { target: targets[n], error: "cancelled: collect condition met", text: "" });

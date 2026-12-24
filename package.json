@@ -4,7 +4,7 @@
   "description": "YwMatrix — 远程 Agent 管理平台（Node.js 实现）",
   "type": "module",
   "engines": {
-    "node": ">=24"
+    "node": "^24.22.1 || ^26.12.1"
   },
   "scripts": {
     "gateway": "node src/gateway.ts",

@@ -25,12 +25,16 @@ export class DraftStore {
             if (!this.cache.has(key)) this.cache.set(key, value || { text: '', files: [] });
         }
         const value = this.cache.get(key);
-        return { text: value.text, files: [...value.files] };
+        return { text: value.text, files: [...value.files],
+            ...(Object.hasOwn(value, 'workdir') ? { workdir: value.workdir } : {}) };
     }
+
+    peek(key) { return this.cache.get(key); }
 
     write(key, value) {
         if (!key) return;
-        const snapshot = { text: value.text, files: [...value.files] };
+        const snapshot = { text: value.text, files: [...value.files],
+            ...(Object.hasOwn(value, 'workdir') ? { workdir: value.workdir } : {}) };
         this.cache.set(key, snapshot);
         this.queue = this.queue.then(() => this.persistence.write(key, snapshot)).catch(this.onError);
     }

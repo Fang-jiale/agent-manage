@@ -7,7 +7,7 @@
 
 | 包 | 用途 |
 |----|------|
-| `ywmatrix-server-linux-x64.tar.gz` | 网关服务端（Linux x86_64，自带 Node 18 运行时） |
+| `ywmatrix-server-linux-x64.tar.gz` | 网关服务端（Linux x86_64，自带 Node 运行时） |
 | `ywmatrix-client-linux-x64.tar.gz` | 终端 AgentClient（Linux x86_64） |
 | `ywmatrix-client-linux-arm64.tar.gz` | 终端 AgentClient（Linux arm64：麒麟/统信、飞腾/鲲鹏） |
 | `ywmatrix-client-win-x64.zip` | 终端 AgentClient（Windows x64） |
@@ -26,7 +26,7 @@ sudo chown -R ywmatrix:ywmatrix /opt/ywmatrix
 # MySQL 只需建库建号（表结构网关自动建，见下）：
 #   CREATE DATABASE IF NOT EXISTS ywmatrix CHARACTER SET utf8mb4;
 #   CREATE USER IF NOT EXISTS 'ywmatrix'@'%' IDENTIFIED BY '强密码';
-#   GRANT ALL PRIVILEGES ON ywmatrix.* TO 'ywmatrix'@'%';
+#   GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX ON ywmatrix.* TO 'ywmatrix'@'%';
 
 sudo cp /opt/ywmatrix/ywmatrix-gateway.service /etc/systemd/system/
 sudo vi /etc/systemd/system/ywmatrix-gateway.service   # 替换 2 处 CHANGE_ME：DB 密码、admin 初始密码
@@ -36,20 +36,19 @@ curl http://127.0.0.1:8080/healthz   # {"status":"ok"} 即就绪
 
 访问 `http://服务器IP:8080`（聊天页）与 `http://服务器IP:8080/admin`（管控台），admin + 初始密码登录。
 
-### 2.1 升级与数据库迁移（不需要手工 SQL）
+### 2.1 无物理外键安装和升级
 
-**所有表结构变更由网关启动时自动完成，幂等可反复执行，不需要单独跑 SQL：**
+1.1.7 起，首次安装和从 1.1.3 等未引入外键的版本直接升级，全程使用普通索引、唯一约束和应用层事务维护关系。无需中间版本，无需额外的外键权限，也无需关闭数据库完整性检查。
 
-- 首启自动建全部表：`users / sessions / messages / agents / device_keys / agent_brands / pairing_codes`；
-- 老库升级自动补列：`agents.brand_id / connector_id / approval_status`，`agent_brands.launch_cmd / conn_type / endpoint`（ALTER 已存在则跳过）。
+升级前先备份数据库、原配置和工作目录中的 data/。停派并确认无活动任务后按本次离线包的 DEPLOY.md 操作。网关启动自动应用尚未登记的迁移，最终版本为 `0012-relationship-indexes`。请保留原来的 JWT 密钥、账号、品牌、设备及附件。
 
-升级操作：停服 → 覆盖 `bin/` 和 `static/` → 启服。建议升级前 `mysqldump` 备份。
+只有曾经安装过带物理外键版本的库，才需要额外检查历史约束。网关不会擅自删除数据库中已有的约束，历史库按 [独立维护说明](legacy-relationships.md) 处理。新装、未上线过这些版本的环境可跳过。
 
 ### 2.2 品牌治理模式（行为变化，务必知晓）
 
 - **不建品牌 = 开放模式**：agent 自由注册，与旧版行为一致，老 client 不受影响。
-- **建了品牌即进入治理模式**：注册必须带合法 `brand_id`，自由注册的老 client 会被拒并断线；client 主动注册进入「待审批」。
-- 推荐做法：先建品牌目录，再让终端全部走 connector 配对接入（见下），agent 实例统一在页面上分配。
+- **品牌目录非空时启用治理**。实例必须关联启用的品牌。1.1.6 智能体凭证可由网关补全绑定的品牌 ID，其他接入方式仍须在注册时提交。新建直连实例默认待审批，开通自动接入的账号可自动获批。
+- 登录用户可在 `/ws/admin` 调用 `brand.list` 查看完整目录。在 `/ws/agent` 上，仅已报到的连接器能查询启用品牌。AgentClient 配对后按清单注册，直连程序从配置读取选定的品牌 ID。
 
 ### 2.3 生产建议
 
@@ -66,17 +65,14 @@ tar xzf ywmatrix-client-linux-*.tar.gz && cd ywmatrix-client-linux-*
 chmod +x start.sh runtime/node
 ```
 
-**首次接入（配对，一次性）：**
+**首次接入与离线审批**
 
-1. 管理员在管控台「设备密钥 → 生成配对码」，把码发给终端用户；
-2. 终端编辑 `start.sh` 填 `GATEWAY` 和 `PAIR_CODE`，执行 `./start.sh`；
-3. 管理员在管控台「Agent 管理 → 待接入」点**批准**——批准后终端自动完成接入，凭证写入 `~/.agent-manage/connector.json`（0600）。
+1. 在控制台「接入新设备」生成一次性配对码，核对目标账号。配对码默认有效期 24 小时。
+2. 启动客户端，在本机 `http://127.0.0.1:9321` 填写网关地址和配对码。新版网关和新版 AgentClient 配合使用，取得申请编号后就可以关闭终端。旧版在线配对需保持连接。
+3. 默认由管理员在“待接入”中核对设备和申请编号，批准或拒绝。开通自动接入的账号可自动获批。以同一系统账号重新启动客户端，自动查询结果，无需再次输入配对码。
+4. 妥善保管 `~/.agent-manage/connector.json.pending`。批准后客户端将绑定本机连接器的设备凭证保存到正式配置 `connector.json`，删除待审批文件。异步申请提交即消耗配对码，被拒绝、过期或撤回后须用新码申请。
 
-> 图形化替代：直接 `./runtime/node ./client.mjs`，浏览器打开终端本机 `http://127.0.0.1:9321`，页面上填网关地址 + 配对码。
-
-**之后每次启动**：`./start.sh` 零参数。
-
-**配对码归属**：谁生成的码，该终端注册的所有 agent 就归谁（页面可见性/消息按属主隔离）；admin 可代他人生成。码一次性、默认 24h 有效。
+支持网关协议的 Agent 可使用智能体凭证直连。品牌目录非空时，为新实例选取启用品牌，已有品牌的实例沿用原品牌。1.1.6 程序只需 `YWM_GATEWAY` 和 `YWM_DEVICE_KEY`。内网 HTTP 服务使用 `ws://<实际主机>:端口/ws/agent`，HTTPS 使用 `wss://`。认证成功后示例自动取得本实例信息并发送注册请求。兼容 1.1.5 时另配 `YWM_AGENT_ID` 和 `YWM_BRAND_ID`，开放模式下无品牌可省略后者。详见 [Agent 接入指南](agent-access.md)。
 
 **Windows 开机自启**：任务计划程序建"登录时运行"任务指向 `start.bat`；Linux 用包内 `ywmatrix-client.service`（先手工完成配对再 enable，service 的 `User` 必须是配对时用的账号）。
 
@@ -85,11 +81,11 @@ chmod +x start.sh runtime/node
 ### 4.1 管理员：管控台（/admin）
 
 - **品牌管理**：维护 agent 目录——名称、logo、能力标签、**连接方式**（stdio 命令启动 / http 服务地址 / ws 服务地址）及对应命令或地址。品牌是终端可选的唯一类型来源。
-- **设备密钥**：长期凭证（`amk_`）的手工管理（推荐用配对码代替）；**生成配对码**给新终端接入用。
+- **接入凭证**（`/admin#keys`）中，「智能体凭证」用于签发和吊销直连实例的专属密钥，「设备凭证」用于管理 AgentClient 配对后的连接器凭证。未绑定实例或连接器的旧密钥标为「通用密钥（兼容）」。
 - **Agent 管理**：
   - 「待接入」批准/拒绝新 connector 的配对请求；
   - 「注册 Agent」给在线 connector 分配品牌实例（也可由终端在本地页自助分配）；
-  - client 自由注册的 agent 显示「待审批」，批准后才可接任务；
+  - 品牌治理下新建的直连实例默认显示「待审批」，获批后可接任务，开通自动接入的账号可自动获批；
   - 移除 connector 托管实例用「移除」（不要用断开，实例共享连接）。
 - **用户**：账号、角色、禁用、重置密码。
 
@@ -101,7 +97,7 @@ chmod +x start.sh runtime/node
 
 ### 4.3 最终用户：聊天页（/）
 
-左侧选 agent（按属主隔离，只能看到自己的；admin 可见全部），右侧对话。工具确认框随任务流式弹出，审批不设超时。
+在通讯录中搜索姓名、岗位或员工 ID，选择真人私聊或数字员工对话。管理员在组织通讯录中显式发布已审批的专用实例后，数字员工全员可见。个人智能体仅本人可用，数字员工历史和任务确认按发起账号隔离。
 
 ## 5. FAQ
 
@@ -109,5 +105,5 @@ chmod +x start.sh runtime/node
 - **老 client 升级后连不上？** 检查是否建了品牌（治理模式）。要么先不建品牌，要么老终端改走配对接入。
 - **配对码报错 invalid or expired？** 码一次性且默认 24h 有效，重新生成。
 - **换网关 / 重新接入？** 删 `~/.agent-manage\connector.json`（Windows 同路径用户目录下）重启后重新配对。
-- **终端能自己注册任意 agent 吗？** 治理模式下不能：只能在品牌目录里选，且主动注册需审批。
+- **终端能自己注册任意 Agent 吗？** 设备凭证只允许注册分配到本连接器的实例。智能体凭证只允许注册绑定的直连实例。
 - **本地页安全吗？** 只绑 127.0.0.1，无远程访问；凭证文件 0600。

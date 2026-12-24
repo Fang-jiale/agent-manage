@@ -14,6 +14,8 @@ export interface AgentConn {
   lastHeartbeat: number;
   alive: boolean;
   deviceKeyID?: string; // 设备密钥连接记录 key id，吊销时按此踢线
+  boundConnectorID?: string;
+  peerIdentity?: string; // Server-internal endpoint generation, from a scoped device key only.
   lastDbTouch?: number; // agents 表状态落库节流用
   lastRegistryTouch?: number; // 注册表刷新节流用
   ip?: string; // AgentClient 连接远端 IP（X-Forwarded-For 优先，否则 socket 远端）
@@ -42,6 +44,7 @@ export interface UserConn {
   alive: boolean;
   isAdmin: boolean; // WS 升级时缓存的角色；角色变更通过 kickUser 强制重连刷新
   ownOnly: boolean; // 对话页连接（?scope=own）：即使 admin 也只推送/通知自己名下的 agent
+  directorySubscribed?: boolean;
 }
 
 export interface TaskState {
@@ -50,6 +53,7 @@ export interface TaskState {
   sessionID: string;
   timer: NodeJS.Timeout;
   createdAt: number;
+  expiresAt?: number;
   groupID?: string;       // 群聊任务：归属群
   parentTaskID?: string;  // 管理者编排：发起 invoke 的父任务
   invokerAgentID?: string; // 管理者编排：管理者 agent（子任务结束时回投结果）
@@ -105,6 +109,7 @@ export interface TaskBuffer {
   chunks: proto.LocalAgentChunk[];
   bytes: number;    // 已缓冲体积，配合 MAX_TASK_BUFFER_BYTES 防长任务撑爆内存
   truncated: boolean;
+  startedAt?: number;
 }
 
 // 单任务落库缓冲上限：超出部分丢弃并在最终消息里标注截断

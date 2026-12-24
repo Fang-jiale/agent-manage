@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import { WebSocket } from "ws";
 import * as proto from "../protocol.ts";
 import { logger } from "../util.ts";
-import { Db, type DbAgentBrand } from "../db.ts";
+import { Db, type DbAgentBrand, type DbMessage } from "../db.ts";
 import { Bus, type RegisteredAgent } from "../bus.ts";
 import type { AttachmentStore } from "../storage.ts";
 import { Metrics } from "../metrics.ts";
@@ -16,6 +16,24 @@ import {
   MAX_TASK_BUFFER_BYTES, SEND_BUFFER_SOFT, SEND_BUFFER_HARD,
 } from "./types.ts";
 
+interface PendingFinalMessage {
+  message: DbMessage;
+  inFlight?: Promise<void>;
+  retryTimer?: NodeJS.Timeout;
+  retryDelayMs?: number;
+}
+
+interface TaskSnapshotWrite {
+  inFlight?: Promise<void>;
+  timer?: NodeJS.Timeout;
+  dirty: boolean;
+  notify: boolean;
+  urgent: boolean;
+  taskNotify: boolean;
+}
+
+const TASK_SNAPSHOT_INTERVAL_MS = 2_000;
+
 export class Hub {
   agents = new Map<string, AgentConn>();
   users = new Map<WebSocket, UserConn>();
@@ -24,6 +42,14 @@ export class Hub {
   pendingRequests = new Map<string, PendingEntry>();
   tasks = new Map<string, TaskState>();
   taskBuffers = new Map<string, TaskBuffer>();
+  private sessionWrites = new Map<string, Promise<unknown>>();
+  private pendingFinalMessages = new Map<string, PendingFinalMessage>();
+  private endedTasks = new Map<string, number>();
+  private sessionTaskVersions = new Map<string, number>();
+  private taskSnapshotWrites = new Map<string, TaskSnapshotWrite>();
+  private taskSummaries = new Map<string, proto.TaskSummary>();
+  private removedTaskSummaries = new Set<string>();
+  private remoteTaskAuthorities = new Map<string, { instanceID: string; agentID: string; expiresAt: number }>();
   // 模板引擎（group.run）等待任务终结的回调队列；settleWaiters 在终态 funnel 唤醒
   taskWaiters = new Map<string, Array<(r: { error?: string; text: string }) => void>>();
   // 编排续聊线程：(groupID, invoker, target, thread_id) → 目标 agent 所见的稳定子会话 id。
@@ -130,13 +156,20 @@ export class Hub {
   // 短暂宽限后关闭，让 flush 的异步写入落地。
   shutdown(): void {
     this.draining = true;
+    for (const pending of this.pendingFinalMessages.values()) {
+      if (pending.retryTimer) clearTimeout(pending.retryTimer);
+      pending.retryTimer = undefined;
+    }
     clearInterval(this.checker);
     if (this.agentListTimer) {
       clearTimeout(this.agentListTimer);
       this.agentListTimer = undefined;
     }
     for (const ts of this.tasks.values()) clearTimeout(ts.timer);
-    for (const taskID of [...this.taskBuffers.keys()]) this.flushTaskBuffer(taskID);
+    for (const snapshot of this.taskSnapshotWrites.values()) if (snapshot.timer) clearTimeout(snapshot.timer);
+    this.taskSnapshotWrites.clear();
+    for (const taskID of [...this.tasks.keys()]) this.untrackTask(taskID, true);
+    for (const taskID of [...this.taskBuffers.keys()]) this.flushTaskBuffer(taskID, "服务关闭，任务已中断");
     for (const [reqID, p] of this.pendingRequests) {
       clearTimeout(p.timer);
       try {
@@ -198,6 +231,7 @@ export class Hub {
   private registeredAgentOf(a: AgentConn): RegisteredAgent {
     return {
       id: a.id,
+      peer_identity: a.peerIdentity,
       owner_id: a.ownerID,
       name: a.name,
       status: a.status || proto.AGENT_STATUS_ONLINE,
@@ -242,7 +276,7 @@ export class Hub {
         capabilities: JSON.stringify(a.capabilities),
         status: a.status || proto.AGENT_STATUS_ONLINE,
         last_ip: a.ip ?? null,
-      }).catch((e) => logger.error("agent upsert failed", { error: String(e) }));
+      }, a.peerIdentity || a.connectorID || a.brandID ? "known-connection" : "new-connection").catch((e) => logger.error("agent upsert failed", { error: String(e) }));
     }
     this.broadcastAgentList();
     this.broadcastAgentEvent("register", a.id, a.ownerID);
@@ -368,10 +402,12 @@ export class Hub {
     for (const u of this.users.values()) {
       if (userID !== undefined && u.userID === userID) u.ws.close(4001, reason);
     }
-    for (const a of this.agents.values()) {
+    const closed = new Set<WebSocket>();
+    for (const a of [...this.agents.values(), ...this.connectors.values()]) {
       if ((userID !== undefined && a.ownerID === userID)
         || (deviceKeyID !== undefined && a.deviceKeyID === deviceKeyID)) {
-        a.ws.close(4001, reason);
+        if (!closed.has(a.ws)) a.ws.close(4001, reason);
+        closed.add(a.ws);
       }
     }
   }
@@ -433,6 +469,20 @@ export class Hub {
 
   canManage(user: UserConn, agent: { ownerID: string }): boolean {
     return user.userID !== "" && (user.isAdmin || user.userID === agent.ownerID);
+  }
+
+  // A directory entry grants conversation access only. Never use this check
+  // for device management, changing ownership or joining a private group.
+  async canChat(user: UserConn, agent: { id: string; ownerID: string }): Promise<boolean> {
+    if (!user.userID || !agent.id || !agent.ownerID) return false;
+    if (agent.ownerID === user.userID) return true;
+    const published = await this.db?.getDigitalEmployee(agent.id);
+    return published?.owner_id === agent.ownerID;
+  }
+
+  notifyDirectoryChanged(): void {
+    this.forwardToUsers("", proto.newNotification(proto.METHOD_DIRECTORY_CHANGED, {}));
+    this.broadcastAgentList();
   }
 
   // admin 角色判定缓存（5s TTL）：管理后台一串调用不再每次查库。
@@ -552,6 +602,17 @@ export class Hub {
     this.agentListTimer = setTimeout(() => {
       this.agentListTimer = undefined;
       void this.agentList().then(async (agents) => {
+        // One lookup per coalesced presence update, independent of user count.
+        // Never forward a service account's hostname, capabilities or IP.
+        if (this.db && [...this.users.values()].some(u => u.directorySubscribed)) {
+          try {
+            const online = new Map(agents.filter(a => a.approval_status === "approved" &&
+              (a.status === proto.AGENT_STATUS_ONLINE || a.status === proto.AGENT_STATUS_BUSY)).map(a => [a.id, a.owner_id]));
+            const ids = (await this.db.listDigitalEmployees()).filter(a => online.get(a.id) === a.owner_id).map(a => a.id);
+            const presence = proto.newNotification(proto.METHOD_DIRECTORY_PRESENCE, { online: ids });
+            for (const u of this.users.values()) if (u.directorySubscribed) this.trySend(u.ws, presence);
+          } catch (error) { logger.warn("directory presence unavailable", { error: String(error) }); }
+        }
         // 昵称按 owner 私有：一次查出全表，普通用户帧在序列化前盖上本人昵称
         const byOwner = new Map<string, Map<string, string>>();
         if (this.db) {
@@ -638,10 +699,7 @@ export class Hub {
 
   // ownerID 为 "" 表示广播给所有用户
   forwardToUsers(ownerID: string, msg: proto.Message): void {
-    for (const user of this.users.values()) {
-      if (ownerID !== "" && user.userID !== ownerID) continue;
-      this.trySend(user.ws, msg);
-    }
+    this.deliverToLocalUsers(ownerID, msg);
     if (this.bus) {
       this.bus.publishUserMessage(ownerID, msg)
         .catch((e) => logger.error("bus publish user msg failed", { error: String(e) }));
@@ -652,6 +710,7 @@ export class Hub {
   deliverToLocalUsers(ownerID: string, msg: proto.Message): void {
     for (const user of this.users.values()) {
       if (ownerID !== "" && user.userID !== ownerID) continue;
+      if (msg.method === proto.METHOD_DIRECTORY_CHANGED && !user.directorySubscribed) continue;
       this.trySend(user.ws, msg);
     }
   }
@@ -664,9 +723,23 @@ export class Hub {
     }
   }
 
-  deliverToLocalAgent(agentID: string, msg: proto.Message): void {
+  deliverToLocalAgent(agentID: string, msg: proto.Message, sourceInstance?: string): void {
+    if (sourceInstance && msg.method === proto.METHOD_AGENT_CHAT) {
+      const taskID = (msg.params as proto.AgentChatParams)?.task_id;
+      if (taskID) this.remoteTaskAuthorities.set(taskID, { instanceID: sourceInstance, agentID, expiresAt: Date.now() + 3_600_000 });
+      for (const [id, route] of this.remoteTaskAuthorities) if (route.expiresAt < Date.now()) this.remoteTaskAuthorities.delete(id);
+    }
     const agent = this.agents.get(agentID);
     if (agent) this.trySend(agent.ws, msg);
+  }
+
+  routeProgressToAuthority(agentID: string, value: proto.ProgressValue): boolean {
+    const route = this.remoteTaskAuthorities.get(value.task_id);
+    if (!route || !this.bus || route.agentID !== agentID) return false;
+    void this.bus.sendTaskProgress(route.instanceID, agentID, value)
+      .catch((e) => logger.error("task progress routing failed", { task_id: value.task_id, error: String(e) }));
+    // Keep the route until expiry: late/duplicate progress must not be persisted locally.
+    return true;
   }
 
   deliverToLocalPending(id: string, msg: proto.Message): boolean {
@@ -701,27 +774,70 @@ export class Hub {
     this.finishRun(p.taskID, "failed", reason);
     this.observeTaskEnd(p.taskID, "failed");
     this.settleWaiters(p.taskID, reason);
-    this.untrackTask(p.taskID);
+    this.untrackTask(p.taskID, true);
+    this.flushTaskBuffer(p.taskID, reason);
+    if (ts && this.db) this.forwardToUsers(ts.ownerID, proto.newNotification(proto.METHOD_ADMIN_PROGRESS, {
+      task_id: p.taskID, session_id: ts.sessionID, agent_id: ts.agentID, done: true, error: reason,
+    } satisfies proto.AdminProgressParams));
   }
 
   trackTask(taskID: string, agentID: string, ownerID: string, sessionID = "", extra?: Partial<TaskState> & { timeoutMs?: number }): void {
     const { timeoutMs, ...state } = extra ?? {};
+    if (this.tasks.has(taskID)) throw new Error("task already running");
+    this.endedTasks.delete(taskID);
+    this.removedTaskSummaries.delete(JSON.stringify([ownerID, taskID]));
     const timer = setTimeout(() => this.taskTimeoutCallback(taskID), timeoutMs ?? this.taskTimeoutMs);
     timer.unref();
-    this.tasks.set(taskID, { agentID, ownerID, sessionID, timer, createdAt: Date.now(), depth: 0, ...state });
+    this.tasks.set(taskID, { agentID, ownerID, sessionID, timer, createdAt: Date.now(), expiresAt: Date.now() + (timeoutMs ?? this.taskTimeoutMs), depth: 0, ...state });
+    const versionKey = JSON.stringify([ownerID, sessionID]);
+    this.sessionTaskVersions.set(versionKey, (this.sessionTaskVersions.get(versionKey) ?? 0) + 1);
+    if (this.db && sessionID) this.taskBuffers.set(taskID, { ownerID, agentID, sessionID, chunks: [], bytes: 0, truncated: false, startedAt: this.tasks.get(taskID)!.createdAt });
+    this.publishTaskSnapshot(taskID);
     this.metrics.inc("ywm_tasks_created_total");
   }
 
-  untrackTask(taskID: string): void {
+  untrackTask(taskID: string, flushWillFollow = false): void {
     const ts = this.tasks.get(taskID);
     if (ts) {
       clearTimeout(ts.timer);
       this.tasks.delete(taskID);
+      this.taskSummaries.delete(taskID);
+      this.removedTaskSummaries.add(JSON.stringify([ts.ownerID, taskID]));
+      const versionKey = JSON.stringify([ts.ownerID, ts.sessionID]);
+      this.sessionTaskVersions.set(versionKey, (this.sessionTaskVersions.get(versionKey) ?? 0) + 1);
+      this.endedTasks.set(taskID, Date.now() + 3_600_000);
+      if (this.endedTasks.size > 10_000) this.endedTasks.delete(this.endedTasks.keys().next().value!);
+      const snapshot = this.taskSnapshotWrites.get(taskID);
+      if (snapshot?.timer) clearTimeout(snapshot.timer);
+      this.taskSnapshotWrites.delete(taskID);
+      const keepHistorySnapshot = flushWillFollow && !!this.db && this.taskBuffers.has(taskID);
+      if (ts.sessionID && (this.db || this.bus)) {
+        void this.withSessionWrite(ts.ownerID, ts.sessionID, async () => {
+          // Lifecycle summaries end independently of the final history write.
+          // This remains behind any in-flight publish in the session queue.
+          await this.removeTaskSummary(ts.ownerID, ts.sessionID, taskID);
+          if (this.bus && !keepHistorySnapshot) await this.bus.removeSessionTask(ts.ownerID, ts.sessionID, taskID);
+        })
+          .catch((e) => logger.error("task snapshot cleanup failed", { error: String(e) }));
+      } else if (!this.db && !this.bus) {
+        this.removedTaskSummaries.delete(JSON.stringify([ts.ownerID, taskID]));
+      }
       // 父任务终结：其名下 invocation 记录一并消亡（子任务的记录引用同Map，无需单独清理）
       if (ts.invocations) ts.invocations.clear();
     }
     // 兜底：任务以非标准路径移除时唤醒还在等的模板引擎
     if (this.taskWaiters.has(taskID)) this.settleWaiters(taskID, "task ended");
+  }
+
+  isTaskEnded(taskID: string): boolean {
+    const expiry = this.endedTasks.get(taskID);
+    if (expiry && expiry > Date.now()) return true;
+    this.endedTasks.delete(taskID);
+    return false;
+  }
+
+  sessionTaskVersion(ownerID: string, sessionID: string): number {
+    return this.sessionTaskVersions.get(JSON.stringify([ownerID, sessionID])) ?? 0;
   }
 
   // ---- 声明式运行模板（group.run）的完成等待 ----
@@ -754,19 +870,22 @@ export class Hub {
   // ---- 消息持久化（db 未配置时静默跳过，保持纯转发模式可运行） ----
 
   // agent_id 兼容群聊路径：群会话传 "group:<gid>"（会话与消息的归因标识）
-  persistUserMessage(params: proto.TaskCreateParams, sessionID: string, ownerID: string): void {
-    if (!this.db) return;
+  persistUserMessage(params: proto.TaskCreateParams, sessionID: string, ownerID: string, expectedExisting = false): Promise<void> {
+    if (!this.db) return Promise.resolve();
     const db = this.db;
     const agentID = params.agent_id ?? "";
     const now = Date.now();
     const run = async () => {
       const existing = await db.getSession(ownerID, sessionID);
+      if (existing && existing.agent_id !== agentID) throw new Error("session target mismatch");
       if (!existing) {
+        if (expectedExisting) throw new Error("session was deleted");
         const title = params.content.trim().replace(/\s+/g, " ").slice(0, 20) || "新会话";
         await db.createSession({ id: sessionID, owner_id: ownerID, agent_id: agentID, title });
       }
       await db.appendMessage({
-        id: crypto.randomUUID(),
+        id: typeof params.metadata?.client_message_id === "string" && params.metadata.client_message_id.length > 0 && params.metadata.client_message_id.length <= 64
+          ? params.metadata.client_message_id : crypto.randomUUID(),
         session_id: sessionID,
         owner_id: ownerID,
         agent_id: agentID,
@@ -780,15 +899,16 @@ export class Hub {
       });
       this.metrics.inc("ywm_messages_persisted_total");
       await db.touchSession(sessionID, now);
+      this.notifySessionChanged(ownerID, sessionID, { agent_id: agentID });
     };
-    run().catch((e) => logger.error("persist user message failed", { error: String(e) }));
+    return this.withSessionWrite(ownerID, sessionID, run);
   }
 
   bufferProgressChunk(taskID: string, ownerID: string, agentID: string, sessionID: string, chunk: proto.LocalAgentChunk): void {
     if (!this.db) return;
     let buf = this.taskBuffers.get(taskID);
     if (!buf) {
-      buf = { ownerID, agentID, sessionID, chunks: [], bytes: 0, truncated: false };
+      buf = { ownerID, agentID, sessionID, chunks: [], bytes: 0, truncated: false, startedAt: this.tasks.get(taskID)?.createdAt ?? Date.now() };
       this.taskBuffers.set(taskID, buf);
     }
     const size = JSON.stringify(chunk).length;
@@ -801,6 +921,8 @@ export class Hub {
     }
     buf.bytes += size;
     buf.chunks.push(chunk);
+    if (isInteractionChunk(chunk)) this.publishTaskSnapshot(taskID);
+    else if (this.bus) this.scheduleTaskSnapshot(taskID);
   }
 
   // 交互应答持久化：把缓冲中的待决交互 chunk 标记为已答（answer 原样随任务落库），
@@ -815,6 +937,7 @@ export class Hub {
         c.answer = response ?? null;
       }
     }
+    this.publishTaskSnapshot(taskID);
   }
 
   // 交互框撤销（confirm_cancelled / 任务终结）：待决交互 chunk 标记 cancelled
@@ -828,6 +951,7 @@ export class Hub {
         c.reason = reason;
       }
     }
+    this.publishTaskSnapshot(taskID);
   }
 
   flushTaskBuffer(taskID: string, errorText?: string): void {
@@ -846,23 +970,300 @@ export class Hub {
     }
     if (buf.truncated) buf.chunks.push({ type: proto.CHUNK_TYPE_TEXT, content: proto.textContent("（输出过长，中间内容已截断）") });
     if (errorText) buf.chunks.push({ type: proto.CHUNK_TYPE_TEXT, content: proto.textContent(errorText) });
-    if (buf.chunks.length === 0) return;
-    const db = this.db;
     const now = Date.now();
-    db.appendMessage({
+    const pending: PendingFinalMessage = { message: {
       id: crypto.randomUUID(),
       session_id: buf.sessionID,
       owner_id: buf.ownerID,
       agent_id: buf.agentID,
       role: "assistant",
-      content: JSON.stringify({ chunks: buf.chunks }),
+      content: JSON.stringify({
+        chunks: buf.chunks,
+        ...(errorText ? { error: errorText } : {}),
+        started_at: buf.startedAt ?? now,
+        duration_ms: Math.max(0, now - (buf.startedAt ?? now)),
+        status: errorText ? /cancel|取消/i.test(errorText) ? "cancelled" : /timeout|超时/i.test(errorText) ? "timeout" : "failed" : "completed",
+      }),
       task_id: taskID,
       created_at: now,
-    }).then(() => {
+    } };
+    this.pendingFinalMessages.set(pending.message.id, pending);
+    void this.writeFinalMessage(pending)
+      .catch((e) => logger.error("persist assistant message failed; retained for retry", { task_id: taskID, error: String(e) }));
+  }
+
+  private writeFinalMessage(pending: PendingFinalMessage): Promise<void> {
+    if (pending.inFlight) return pending.inFlight;
+    if (!this.pendingFinalMessages.has(pending.message.id)) return Promise.resolve();
+    if (pending.retryTimer) clearTimeout(pending.retryTimer);
+    pending.retryTimer = undefined;
+    const message = pending.message;
+    const work = this.withSessionWrite(message.owner_id, message.session_id, async () => {
+      // Retry lifecycle cleanup even while SQL remains unavailable. A Redis
+      // failure must not prevent a recovered database from saving the result.
+      await this.removeTaskSummary(message.owner_id, message.session_id, message.task_id!)
+        .catch((error) => logger.warn("task summary cleanup pending", { task_id: message.task_id, error: String(error) }));
+      if (!this.db) throw new Error("storage unavailable");
+      await this.db.appendMessage(message);
       this.metrics.inc("ywm_messages_persisted_total");
-      return db.touchSession(buf.sessionID, now);
-    })
-      .catch((e) => logger.error("persist assistant message failed", { error: String(e) }));
+      await this.db.touchSession(message.session_id, message.created_at);
+      if (this.bus) await this.bus.removeSessionTask(message.owner_id, message.session_id, message.task_id!);
+      await this.removeTaskSummary(message.owner_id, message.session_id, message.task_id!);
+      if (pending.retryTimer) clearTimeout(pending.retryTimer);
+      pending.retryTimer = undefined;
+      this.pendingFinalMessages.delete(message.id);
+      this.notifySessionChanged(message.owner_id, message.session_id);
+    });
+    pending.inFlight = work;
+    void work.finally(() => { if (pending.inFlight === work) pending.inFlight = undefined; }).catch(() => {});
+    void work.catch(() => {
+      if (this.draining || !this.pendingFinalMessages.has(message.id) || pending.retryTimer) return;
+      const delay = pending.retryDelayMs ?? 500;
+      pending.retryDelayMs = Math.min(delay * 2, 30_000);
+      pending.retryTimer = setTimeout(() => {
+        pending.retryTimer = undefined;
+        void this.writeFinalMessage(pending).catch(() => {});
+      }, delay);
+      pending.retryTimer.unref();
+    });
+    return work;
+  }
+
+  // A failed final write is retained with its original ID. Reads either recover
+  // that write or fail explicitly; they must not return successful stale history.
+  async recoverSessionWrites(ownerID?: string, sessionID?: string): Promise<void> {
+    const pending = [...this.pendingFinalMessages.values()].filter(({ message }) =>
+      (ownerID === undefined || message.owner_id === ownerID) && (sessionID === undefined || message.session_id === sessionID));
+    await Promise.all(pending.map((entry) => this.writeFinalMessage(entry)));
+  }
+
+  async waitForAllSessionWrites(): Promise<void> {
+    const recovery = await Promise.allSettled([...this.pendingFinalMessages.values()].map((entry) => this.writeFinalMessage(entry)));
+    while (this.sessionWrites.size > 0) await Promise.allSettled([...this.sessionWrites.values()]);
+    if (recovery.some((r) => r.status === "rejected") || this.pendingFinalMessages.size > 0) throw new Error("some session messages could not be persisted");
+  }
+
+  // One queue per account/session; Redis adds the same short critical section across instances.
+  withSessionWrite<T>(ownerID: string, sessionID: string, fn: () => Promise<T>): Promise<T> {
+    const key = JSON.stringify([ownerID, sessionID]);
+    const prior = this.sessionWrites.get(key) ?? Promise.resolve();
+    const next = prior.catch(() => {}).then(() => this.bus ? this.bus.withSessionLock(ownerID, sessionID, fn) : fn());
+    this.sessionWrites.set(key, next);
+    void next.finally(() => { if (this.sessionWrites.get(key) === next) this.sessionWrites.delete(key); }).catch(() => {});
+    return next;
+  }
+
+  async waitForSessionWrites(ownerID: string, sessionID?: string): Promise<void> {
+    if (sessionID) {
+      const key = JSON.stringify([ownerID, sessionID]);
+      while (this.sessionWrites.has(key)) await this.sessionWrites.get(key);
+    } else {
+      await Promise.all([...this.sessionWrites].filter(([key]) => JSON.parse(key)[0] === ownerID).map(([, work]) => work));
+    }
+  }
+
+  notifySessionChanged(ownerID: string, sessionID: string, extra: Omit<proto.SessionChangedParams, "session_id"> = {}): void {
+    this.forwardToUsers(ownerID, proto.newNotification(proto.METHOD_SESSION_CHANGED, { session_id: sessionID, ...extra } satisfies proto.SessionChangedParams));
+  }
+
+  private activeTaskInfo(taskID: string): proto.ActiveSessionTask | undefined {
+    const ts = this.tasks.get(taskID);
+    if (!ts) return undefined;
+    const chunks = JSON.parse(JSON.stringify(this.taskBuffers.get(taskID)?.chunks ?? [])) as proto.LocalAgentChunk[];
+    return {
+      task_id: taskID, session_id: ts.sessionID, agent_id: ts.agentID,
+      ...(ts.groupID ? { group_id: ts.groupID } : {}),
+      ...(ts.parentTaskID ? { parent_task_id: ts.parentTaskID } : {}),
+      created_at: ts.createdAt, content: { chunks },
+      status: chunks.some((c) => isInteractionChunk(c) && !(c as BufferedInteractionChunk).answered && !(c as BufferedInteractionChunk).cancelled) ? "waiting" : "running",
+    };
+  }
+
+  async activeSessionTasks(ownerID: string, sessionID: string): Promise<proto.ActiveSessionTask[]> {
+    const tasks = new Map((this.bus ? await this.bus.listSessionTasks(ownerID, sessionID) : []).map((task) => [task.task_id, task]));
+    for (const [id, ts] of this.tasks) if (ts.ownerID === ownerID && ts.sessionID === sessionID) tasks.set(id, this.activeTaskInfo(id)!);
+    return [...tasks.values()].sort((a, b) => a.created_at - b.created_at);
+  }
+
+  async hasActiveSessionTasks(ownerID: string, sessionID: string): Promise<boolean> {
+    for (const task of this.tasks.values()) if (task.ownerID === ownerID && task.sessionID === sessionID) return true;
+    return this.bus ? this.bus.hasSessionTasks(ownerID, sessionID) : false;
+  }
+
+  async listTaskSummaries(ownerID: string): Promise<proto.TaskSummary[]> {
+    // Redis is authoritative for remote instances. An outage must surface as an
+    // error instead of presenting this gateway's partial registry as complete.
+    const remote = this.bus ? await this.bus.listOwnerTaskSummaries(ownerID) : [];
+    const byID = new Map<string, proto.TaskSummary>();
+    for (const summary of remote) {
+      if (this.removedTaskSummaries.has(JSON.stringify([ownerID, summary.task_id]))) continue;
+      byID.set(summary.task_id, {
+        task_id: summary.task_id, session_id: summary.session_id, agent_id: summary.agent_id,
+        ...(summary.group_id ? { group_id: summary.group_id } : {}),
+        ...(summary.parent_task_id ? { parent_task_id: summary.parent_task_id } : {}),
+        created_at: summary.created_at, updated_at: summary.updated_at,
+        status: summary.status, waiting_count: summary.waiting_count,
+      });
+    }
+    for (const [id, task] of this.tasks) {
+      if (task.ownerID !== ownerID || !task.sessionID) continue;
+      const summary = this.taskSummaries.get(id);
+      if (summary) byID.set(id, { ...summary });
+    }
+    return [...byID.values()];
+  }
+
+  private refreshTaskSummary(taskID: string): boolean {
+    const task = this.tasks.get(taskID);
+    if (!task?.sessionID) return false;
+    const waitingCount = (this.taskBuffers.get(taskID)?.chunks ?? []).filter((chunk) =>
+      isInteractionChunk(chunk) && !(chunk as BufferedInteractionChunk).answered && !(chunk as BufferedInteractionChunk).cancelled).length;
+    const previous = this.taskSummaries.get(taskID);
+    if (previous && previous.waiting_count === waitingCount) return false;
+    this.taskSummaries.set(taskID, {
+      task_id: taskID, session_id: task.sessionID, agent_id: task.agentID,
+      ...(task.groupID ? { group_id: task.groupID } : {}),
+      ...(task.parentTaskID ? { parent_task_id: task.parentTaskID } : {}),
+      created_at: task.createdAt,
+      updated_at: previous ? Math.max(Date.now(), previous.updated_at + 1) : task.createdAt,
+      status: waitingCount > 0 ? "waiting" : "running", waiting_count: waitingCount,
+    });
+    return true;
+  }
+
+  private notifyTaskChanged(ownerID: string, sessionID: string, taskID: string, removed = false): void {
+    this.forwardToUsers(ownerID, proto.newNotification(proto.METHOD_TASK_CHANGED, {
+      task_id: taskID, session_id: sessionID, ...(removed ? { removed: true } : {}),
+    } satisfies proto.TaskChangedParams));
+  }
+
+  private async removeTaskSummary(ownerID: string, sessionID: string, taskID: string): Promise<void> {
+    const key = JSON.stringify([ownerID, taskID]);
+    if (!this.removedTaskSummaries.has(key)) return;
+    if (this.bus) await this.bus.removeOwnerTaskSummary(ownerID, taskID);
+    if (!this.removedTaskSummaries.delete(key)) return;
+    this.notifyTaskChanged(ownerID, sessionID, taskID, true);
+  }
+
+  private publishTaskSnapshot(taskID: string, notify = true): void {
+    const ts = this.tasks.get(taskID);
+    if (!ts?.sessionID) return;
+    const taskChanged = notify && this.refreshTaskSummary(taskID);
+    if (!this.db && !this.bus) return;
+    const snapshot = this.taskSnapshotWrite(taskID);
+    snapshot.dirty = true;
+    snapshot.notify ||= notify;
+    snapshot.urgent ||= notify;
+    snapshot.taskNotify ||= taskChanged;
+    if (snapshot.timer) clearTimeout(snapshot.timer);
+    snapshot.timer = undefined;
+    this.writeTaskSnapshot(taskID, snapshot);
+  }
+
+  private scheduleTaskSnapshot(taskID: string): void {
+    if (!this.bus || !this.tasks.has(taskID)) return;
+    const snapshot = this.taskSnapshotWrite(taskID);
+    snapshot.dirty = true;
+    this.armTaskSnapshot(taskID, snapshot);
+  }
+
+  private taskSnapshotWrite(taskID: string): TaskSnapshotWrite {
+    let snapshot = this.taskSnapshotWrites.get(taskID);
+    if (!snapshot) {
+      snapshot = { dirty: false, notify: false, urgent: false, taskNotify: false };
+      this.taskSnapshotWrites.set(taskID, snapshot);
+    }
+    return snapshot;
+  }
+
+  private armTaskSnapshot(taskID: string, snapshot: TaskSnapshotWrite): void {
+    if (snapshot.inFlight || snapshot.timer || !snapshot.dirty) return;
+    snapshot.timer = setTimeout(() => {
+      snapshot.timer = undefined;
+      this.writeTaskSnapshot(taskID, snapshot);
+    }, TASK_SNAPSHOT_INTERVAL_MS);
+    snapshot.timer.unref();
+  }
+
+  // One queued/in-flight write plus a dirty bit per task, regardless of Redis
+  // latency. Changes while queued are captured together when the lock is held.
+  private writeTaskSnapshot(taskID: string, snapshot: TaskSnapshotWrite): void {
+    if (snapshot.inFlight || this.taskSnapshotWrites.get(taskID) !== snapshot) return;
+    const ts = this.tasks.get(taskID);
+    if (!ts) return;
+    let claimedNotify = false;
+    let claimedTaskNotify = false;
+    const work = this.withSessionWrite(ts.ownerID, ts.sessionID, async () => {
+      if (this.taskSnapshotWrites.get(taskID) !== snapshot || this.tasks.get(taskID) !== ts || !snapshot.dirty) return;
+      claimedNotify = snapshot.notify;
+      claimedTaskNotify = snapshot.taskNotify;
+      const summary = claimedTaskNotify ? this.taskSummaries.get(taskID) : undefined;
+      snapshot.dirty = false;
+      snapshot.notify = false;
+      snapshot.urgent = false;
+      snapshot.taskNotify = false;
+      if (this.bus) {
+        const task = this.activeTaskInfo(taskID);
+        if (task) await this.bus.setSessionTask(ts.ownerID, task, ts.expiresAt ?? Date.now() + this.taskTimeoutMs);
+        if (summary && this.tasks.get(taskID) === ts) await this.bus.setOwnerTaskSummary(ts.ownerID, summary, ts.expiresAt ?? Date.now() + this.taskTimeoutMs);
+      }
+      if (claimedNotify && this.taskSnapshotWrites.get(taskID) === snapshot && this.tasks.get(taskID) === ts) this.notifySessionChanged(ts.ownerID, ts.sessionID);
+      if (claimedTaskNotify && this.taskSnapshotWrites.get(taskID) === snapshot && this.tasks.get(taskID) === ts) this.notifyTaskChanged(ts.ownerID, ts.sessionID, taskID);
+    });
+    snapshot.inFlight = work;
+    const settled = (error?: unknown) => {
+      if (this.taskSnapshotWrites.get(taskID) !== snapshot) return;
+      snapshot.inFlight = undefined;
+      if (error !== undefined) {
+        snapshot.dirty = true;
+        snapshot.notify ||= claimedNotify;
+        snapshot.taskNotify ||= claimedTaskNotify;
+        logger.error("task snapshot update failed", { error: String(error) });
+      }
+      if (!snapshot.dirty) {
+        this.taskSnapshotWrites.delete(taskID);
+      } else if (error === undefined && snapshot.urgent) {
+        this.writeTaskSnapshot(taskID, snapshot);
+      } else {
+        this.armTaskSnapshot(taskID, snapshot);
+      }
+    };
+    void work.then(() => settled(), (error: unknown) => settled(error));
+  }
+
+  // Cancel at the task authority immediately; a lost client/agent acknowledgement
+  // must not leave all other browsers showing the task as running until timeout.
+  cancelTaskFamily(ownerID: string, params: proto.TaskCancelParams, isAdmin = false): number {
+    const selected = new Set<string>();
+    for (const [id, ts] of this.tasks) {
+      if (ts.ownerID !== ownerID && !isAdmin) continue;
+      if (id === params.task_id || (params.group_id && (id.startsWith(`${params.task_id}#`) || id.startsWith(`${params.task_id}:`)))) selected.add(id);
+    }
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const [id, ts] of this.tasks) if (ts.parentTaskID && selected.has(ts.parentTaskID) && !selected.has(id) && (ts.ownerID === ownerID || isAdmin)) {
+        selected.add(id); changed = true;
+      }
+    }
+    const reason = "任务已取消";
+    for (const id of selected) {
+      const ts = this.tasks.get(id);
+      if (!ts) continue;
+      this.finishRun(id, "cancelled", reason);
+      if (this.db && id.startsWith(`${params.task_id}:`)) {
+        void this.db.finishRun(id, "cancelled", reason, Date.now()).catch((e) => logger.error("run cancellation failed", { error: String(e) }));
+      }
+      this.notifySubtaskResult(id, ts, reason);
+      this.settleWaiters(id, reason);
+      this.untrackTask(id, true);
+      this.flushTaskBuffer(id, reason);
+      this.forwardToAgent(ts.agentID, proto.newNotification(proto.METHOD_AGENT_CANCEL, { task_id: id, session_id: ts.threadSessionID || ts.sessionID || undefined } satisfies proto.AgentCancelParams));
+      this.forwardToUsers(ts.ownerID, proto.newNotification(proto.METHOD_ADMIN_PROGRESS, {
+        task_id: id, agent_id: ts.agentID, session_id: ts.sessionID, group_id: ts.groupID, parent_task_id: ts.parentTaskID, done: true, error: reason,
+      } satisfies proto.AdminProgressParams));
+    }
+    return selected.size;
   }
 
   // 管理者编排：子任务终结（done/error/timeout）时把结果回投给管理者 agent。
@@ -931,7 +1332,7 @@ export class Hub {
       };
       this.finishRun(c.taskID, "cancelled", reason);
       this.observeTaskEnd(c.taskID, "failed");
-      this.untrackTask(c.taskID);
+      this.untrackTask(c.taskID, true);
       this.flushTaskBuffer(c.taskID, reason);
       this.forwardToAgent(cts.agentID, proto.newNotification(proto.METHOD_AGENT_CANCEL, {
         task_id: c.taskID,
@@ -970,7 +1371,7 @@ export class Hub {
     this.observeTaskEnd(taskID, "timeout");
     this.finishRun(taskID, "timeout", "任务超时");
     this.settleWaiters(taskID, "任务超时");
-    this.tasks.delete(taskID);
+    this.untrackTask(taskID, true);
     logger.warn("task timeout", { task_id: taskID, agent_id: ts.agentID });
     this.notifySubtaskResult(taskID, ts, "任务超时");
     this.flushTaskBuffer(taskID, "任务超时");

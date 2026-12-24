@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>YwMatrix 终端</title>
+    <title>YwMatrix 客户端</title>
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self'; object-src 'none'; base-uri 'none'">
     <style>
         :root {
@@ -23,6 +23,10 @@
             --danger: #ef4444;
             --success: #10b981;
             --warning: #f59e0b;
+            --success-text: #065f46;
+            --warning-text: #92400e;
+            --danger-text: #b91c1c;
+            --accent-text: #066b4d;
             --shadow-sm: 0 1px 2px rgba(15,23,42,.04), 0 1px 3px rgba(15,23,42,.06);
             --shadow-md: 0 2px 6px rgba(15,23,42,.05), 0 8px 20px rgba(15,23,42,.08);
             --shadow-lg: 0 4px 12px rgba(15,23,42,.06), 0 20px 44px rgba(15,23,42,.14);
@@ -44,6 +48,10 @@
                 --border-strong: #475569;
                 --accent: #34d399;
                 --accent-soft: #064e3b;
+                --success-text: #34d399;
+                --warning-text: #fbbf24;
+                --danger-text: #f87171;
+                --accent-text: #34d399;
                 --shadow-sm: 0 1px 2px rgba(0,0,0,.3);
                 --shadow-md: 0 4px 12px rgba(0,0,0,.4);
                 --shadow-lg: 0 12px 32px rgba(0,0,0,.5);
@@ -112,11 +120,11 @@
             font-size: 11.5px; font-weight: 600; padding: 2px 9px; border-radius: 99px;
             background: var(--bg-hover); color: var(--text-secondary); white-space: nowrap;
         }
-        .chip.green { background: color-mix(in srgb, var(--success) 14%, transparent); color: var(--success); }
-        .chip.amber { background: color-mix(in srgb, var(--warning) 14%, transparent); color: var(--warning); }
-        .chip.accent { background: var(--accent-soft); color: var(--accent); }
-        .chip.red { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
-        .cell-sub.err { color: var(--danger); word-break: break-all; margin-top: 3px; }
+        .chip.green { background: color-mix(in srgb, var(--success) 14%, transparent); color: var(--success-text); }
+        .chip.amber { background: color-mix(in srgb, var(--warning) 14%, transparent); color: var(--warning-text); }
+        .chip.accent { background: var(--accent-soft); color: var(--accent-text); }
+        .chip.red { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger-text); }
+        .cell-sub.err { color: var(--danger-text); word-break: break-all; margin-top: 3px; }
 
         .table-wrap {
             border: 1px solid var(--border); border-radius: var(--radius);
@@ -135,14 +143,20 @@
         .cell-sub { font-size: 11.5px; color: var(--text-tertiary); font-family: var(--mono); word-break: break-all; }
         .row-actions { display: flex; gap: 6px; justify-content: flex-end; }
         .row-actions button {
-            font-size: 12px; color: var(--text-secondary); padding: 3px 8px;
+            font-size: 12px; color: var(--text-secondary); padding: 6px 10px;
+            border: 1px solid var(--border-strong); background: var(--bg);
             border-radius: 6px; transition: background .15s, color .15s; white-space: nowrap;
         }
         .row-actions button:hover { background: var(--bg-hover); color: var(--text); }
-        .row-actions button.danger { color: var(--danger); }
+        .row-actions button.btn-primary { background: var(--accent-gradient); color: #fff; border-color: var(--accent); }
+        .row-actions button.btn-primary:hover { background: var(--accent-gradient-hover); }
+        .row-actions button.danger { color: var(--danger-text); }
+        .row-actions button:disabled { opacity: .5; cursor: not-allowed; }
         .empty-tip { padding: 30px; text-align: center; color: var(--text-tertiary); font-size: 13px; }
 
-        .section-error { font-size: 12.5px; color: var(--danger); margin-top: 8px; display: none; }
+        .section-error { font-size: 12.5px; color: var(--danger-text); margin-top: 8px; display: none; }
+        .activity-warning { color: var(--warning-text); margin-bottom: 14px; }
+        input[aria-invalid="true"] { border-color: var(--danger-text); }
 
         .modal-overlay {
             position: fixed; inset: 0; z-index: 300;
@@ -190,13 +204,16 @@
         .client-layout { display: grid; grid-template-columns: 180px minmax(0,1fr); min-height: calc(100vh - 56px); }
         .client-nav { padding: 24px 12px; background: var(--bg); border-right: 1px solid var(--border); }
         .client-nav button { display: block; width: 100%; text-align: left; padding: 11px 16px; margin: 5px 0; border-radius: 8px; color: var(--text-secondary); }
-        .client-nav button.active { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+        .client-nav button.active { color: var(--accent-text); background: var(--accent-soft); font-weight: 600; }
         .device-label { padding: 0 16px 20px; color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }
         .page { width: 100%; max-width: 1120px; padding: 28px; }
         .page h1 { font-size: 23px; margin-bottom: 8px; }
         .page-intro { color: var(--text-secondary); margin-bottom: 24px; }
         .overview-actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 20px 0; }
-        .connection-stage { padding: 12px 14px; margin-top: 14px; border-radius: 8px; background: var(--accent-soft); color: var(--text); }
+        .connection-stage { padding: 12px 14px; margin-top: 14px; border-radius: 8px; background: var(--accent-soft); color: var(--text); white-space: pre-line; overflow-wrap: anywhere; }
+        .connection-stage.is-error { background: var(--bg-hover); color: var(--danger-text); }
+        .pair-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+        .pair-actions button { margin-top: 12px; }
         .table-wrap { overflow-x: auto; }
         .agent-cards { display: grid; grid-template-columns: repeat(auto-fit,minmax(230px,1fr)); gap: 14px; }
         .agent-tile { padding: 18px; border: 1px solid var(--border); background: var(--bg); border-radius: 12px; min-width: 0; }
@@ -219,7 +236,7 @@
         .product-advanced button { display: block; margin: 4px 0; }
         .page-heading { display:flex; justify-content:space-between; align-items:flex-start; gap:16px; flex-wrap:wrap; margin-bottom:22px; }
         .page-heading .page-intro { margin:0; }
-        .page-eyebrow { color:var(--accent); font-size:12px; letter-spacing:1px; margin-bottom:7px; font-weight:600; }
+        .page-eyebrow { color:var(--accent-text); font-size:12px; letter-spacing:1px; margin-bottom:7px; font-weight:600; }
         .page-status { color:var(--text-secondary); font-size:12px; padding:9px 0; }
         .connection-alert { padding:12px 16px; margin-bottom:20px; border:1px solid var(--border-strong); border-radius:10px; background:var(--bg); display:flex; align-items:center; justify-content:space-between; gap:12px; }
         .overview-summary { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; margin:18px 0; }
@@ -231,10 +248,13 @@
         .client-toolbar input { flex:1; min-width:160px; }
         .client-toolbar input,.client-toolbar select { padding:9px 12px; border:1px solid var(--border-strong); background:var(--bg); color:var(--text); border-radius:8px; font-size:13px; }
         .result-count { font-size:12px; color:var(--text-secondary); margin-bottom:14px; }
+        .filter-context { display:flex; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px; font-size:12px; color:var(--text-secondary); }
         .product-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,285px),1fr)); gap:16px; }
         .product-tile { display:flex; flex-direction:column; padding:20px; border:1px solid var(--border); border-radius:12px; background:var(--bg); min-width:0; }
         .product-tile h3 { font-size:16px; margin:0; }
         .product-title { display:flex; gap:10px; align-items:center; margin-bottom:12px; }
+        .product-logo { display:grid; place-items:center; width:28px; height:28px; border-radius:7px; flex-shrink:0; background:var(--accent-soft); color:var(--accent-text); font-size:14px; font-weight:650; }
+        img.product-logo { object-fit:contain; }
         .product-description { color:var(--text-secondary); font-size:13px; margin-bottom:16px; overflow-wrap:anywhere; }
         .product-meta { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:14px 0; font-size:12px; color:var(--text-secondary); }
         .product-tile .row-actions { margin-top:auto; padding-top:15px; border-top:1px solid var(--border); justify-content:flex-start; flex-wrap:wrap; }
@@ -260,6 +280,8 @@
         .activity-dot.done { background:var(--accent); }.activity-dot.failed { background:var(--danger); }.activity-dot.running { background:var(--warning); }
         .activity-content { flex:1; min-width:0; }
         .activity-content .form-hint { overflow-wrap:anywhere; }
+        .activity-content .row-actions { justify-content:flex-start; flex-wrap:wrap; margin-top:12px; }
+        .connection-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:16px; }
         .modal { max-height:85vh; overflow-y:auto; }.modal p { white-space:pre-line; }
         @media(max-width:720px){.overview-summary{gap:8px}.summary-item{padding:12px}.summary-item strong{font-size:24px}.setup-progress{gap:8px;flex-wrap:wrap}.page-heading{gap:6px}.client-nav{position:sticky;top:0;z-index:40}.client-nav button.active{box-shadow:inset 0 -2px var(--accent)}.product-grid{grid-template-columns:1fr}.product-tile .row-actions button{min-height:40px}}
         @media(max-width:720px) {
@@ -275,7 +297,7 @@
 </head>
 <body>
     <header class="topbar">
-        <span class="topbar-title">YwMatrix 终端</span>
+        <span class="topbar-title">YwMatrix 客户端</span>
         <span class="topbar-sub">连接设备，让智能体随时可用</span>
         <a id="docsLink" href="#" target="_blank" style="font-size:12.5px;color:var(--text-secondary);display:none">使用文档</a>
         <span class="spacer"></span>
@@ -293,7 +315,7 @@
         <button data-page="settings">设置</button>
     </nav>
     <main class="page">
-        <div class="page-heading"><div><div class="page-eyebrow">YWMATRIX / 本机工作区</div><h1 id="pageTitle">设备概览</h1><p class="page-intro" id="pageIntro">连接组织，选择智能体，即可开始使用。</p></div><span class="page-status" id="lastUpdated" role="status">正在读取设备状态…</span></div>
+        <div class="page-heading"><div><div class="page-eyebrow">YWMATRIX / 本机工作区</div><h1 id="pageTitle" tabindex="-1">设备概览</h1><p class="page-intro" id="pageIntro">连接组织，选择智能体，即可开始使用。</p></div><span class="page-status" id="lastUpdated" role="status">正在读取设备状态…</span></div>
         <div class="connection-alert" id="clientNotice" hidden role="status"><span id="clientNoticeText"></span><button class="btn btn-ghost" id="retryState">重新检查</button></div>
         <section class="client-page" data-view="overview">
         <!-- 连接状态 / 配对 -->
@@ -311,12 +333,13 @@
             <div style="margin-bottom:0">
                 <div class="client-toolbar"><input type="search" id="agentSearch" placeholder="搜索智能体名称…" aria-label="搜索我的智能体"><select id="agentFilter" aria-label="智能体状态"><option value="all">全部状态</option><option value="running">运行中</option><option value="attention">需要关注</option></select></div>
                 <div class="result-count" id="agentCount"></div>
+                <div class="filter-context" id="agentBrandContext" hidden><span id="agentBrandLabel"></span><button class="btn btn-ghost" id="clearAgentBrand">显示全部智能体</button></div>
                 <div class="agent-cards" id="agentRows"></div>
                 <div class="empty-tip" id="agentEmpty" style="display:none"></div>
             </div>
-            <div class="section-error" id="agentsError"></div>
+            <div class="section-error" id="agentsError" role="alert"></div>
         </div>
-        <button class="btn btn-primary" data-page="catalog">前往智能体中心</button>
+        <button class="btn btn-ghost" id="agentCatalogLink" data-page="catalog">前往智能体中心</button>
         </section>
         <section class="client-page" data-view="catalog" hidden>
 
@@ -330,7 +353,7 @@
             <div class="result-count" id="productCount"></div>
             <div class="product-grid" id="productRows"></div>
             <div class="empty-tip" id="productEmpty" style="display:none"></div>
-            <div class="section-error" id="productError"></div>
+            <div class="section-error" id="productError" role="alert"></div>
         </div>
 
         <!-- 添加 智能体 -->
@@ -347,13 +370,13 @@
                 <textarea id="addCmd" rows="2" placeholder="默认用品牌命令"></textarea>
                 <button class="btn btn-primary" id="addBtn">添加</button>
             </div>
-            <div class="section-error" id="addError"></div>
+            <div class="section-error" id="addError" role="alert"></div>
             </details>
         </div>
         </section>
-        <section class="client-page" data-view="activity" hidden><div class="card"><h2>最近活动</h2><div id="activityList">暂无活动记录</div><button class="btn btn-ghost" id="refreshActivities">刷新</button></div></section>
+        <section class="client-page" data-view="activity" hidden><div class="card"><h2>最近活动</h2><div class="section-error activity-warning" id="activityWarning" role="status" aria-live="polite"></div><div id="activityList">暂无活动记录</div><button class="btn btn-ghost" id="refreshActivities">刷新</button></div></section>
         <section class="client-page" data-view="settings" hidden>
-            <div class="card"><h2>组织连接</h2><p class="card-desc" id="settingsGateway">尚未连接</p><button class="btn btn-ghost" id="resetConnectionBtn">更换组织／重新接入</button><div class="section-error" id="settingsError"></div></div>
+            <div class="card"><h2>组织连接</h2><p class="card-desc" id="settingsGateway">尚未连接</p><button class="btn btn-ghost" id="resetConnectionBtn">更换组织／重新接入</button><div class="section-error" id="settingsError" role="alert"></div></div>
             <div class="card"><h2>智能体安装位置</h2><p class="card-desc">更改后用于新安装；已有目录和智能体不会被自动搬移。</p><div class="form-row"><input type="text" id="productsDirInput" placeholder="使用默认用户目录" autocomplete="off" aria-label="智能体安装目录"><button class="btn btn-ghost" id="chooseDirectory" hidden>选择目录</button><button class="btn btn-primary" id="productsDirSave">保存</button><button class="btn btn-ghost" id="revertDirectory">恢复当前值</button></div><p class="form-hint" id="directoryHint" role="status">尚未保存的修改会保留，自动刷新不会覆盖输入。</p></div>
             <div class="card" id="desktopSettings" hidden><h2>桌面设置</h2><div class="settings-line"><label><input type="checkbox" id="startAtLogin">登录系统后自动启动</label></div><div class="settings-line"><label><input type="checkbox" id="closeToTray">关闭窗口时保持后台运行</label></div><p class="form-hint">从托盘选择「退出并停止智能体」可结束运行。</p><div class="settings-line"><button class="btn btn-ghost" id="restartCore">重启后台服务</button><button class="btn btn-ghost" id="exportDiagnostics">导出诊断摘要</button></div><p class="form-hint" id="desktopVersion"></p></div>
         </section>
@@ -368,7 +391,7 @@
             <p id="modalText"></p>
             <div class="modal-actions">
                 <button class="btn btn-ghost" id="modalCancel">取消</button>
-                <button class="btn btn-ghost" id="modalOk" style="color:var(--danger)">确定</button>
+                <button class="btn btn-ghost" id="modalOk" style="color:var(--danger-text)">确定</button>
             </div>
         </div>
     </div>
@@ -379,8 +402,9 @@
             <h3 id="commandTitle">编辑启动命令</h3>
             <p id="cmdAgentLabel"></p>
             <div class="form-field">
-                <label id="cmdLabel">启动命令覆盖</label>
-                <textarea id="cmdInput" rows="3" placeholder="留空 = 清除本机覆盖，回退品牌/本地命令"></textarea>
+                <label id="cmdLabel" for="cmdInput">启动命令覆盖</label>
+                <textarea id="cmdInput" rows="3" aria-describedby="cmdScopeHint" placeholder="留空则恢复默认配置"></textarea>
+                <p class="form-hint" id="cmdScopeHint"></p>
             </div>
             <div class="modal-actions">
                 <button class="btn btn-ghost" id="cmdCancel">取消</button>
@@ -422,7 +446,7 @@
 
             function showError(el, message) {
                 el.textContent = message || '';
-                el.style.display = message ? '' : 'none';
+                el.style.display = message ? 'block' : 'none';
             }
             const renderedLists = new WeakMap();
             function renderList(container, markup) {
@@ -520,10 +544,22 @@
                 const container = document.getElementById('activityList');
                 try {
                     const result = await api('/api/activities');
+                    const warning = typeof result.warning === 'string' ? result.warning : '';
+                    const warningEl = document.getElementById('activityWarning');
+                    if (warningEl.textContent !== warning) showError(warningEl, warning);
                     renderList(container, (result.activities || []).map(item => '<div class="activity-row" data-item="' + escapeAttr(item.id) + '"><span class="activity-dot ' + (['done','failed','running'].includes(item.status) ? item.status : '') + '" aria-hidden="true"></span><div class="activity-content"><strong>' + escapeHtml(item.title) +
                         '</strong><span class="chip ' + (item.status === 'done' ? 'green' : item.status === 'failed' ? 'red' : 'amber') + '">' +
                         escapeHtml(item.stage) + '</span><div class="form-hint">' + escapeHtml(new Date(item.updated_at).toLocaleString()) +
-                        (item.error ? ' · ' + escapeHtml(item.error) : '') + '</div></div></div>').join('') || '<div class="empty-tip"><strong>还没有活动记录</strong>连接组织或安装智能体后，可以在这里查看每一步的结果。</div>');
+                        (item.error ? ' · ' + escapeHtml(item.error) : '') + '</div>' +
+                        (item.status === 'failed' ? '<div class="form-hint">请先检查当前状态，再从对应页面重新操作。</div><div class="row-actions">' +
+                            (item.title === '连接组织' ? '<button data-act="overview">查看组织连接</button>' : '<button data-act="agents">查看我的智能体</button><button data-act="catalog">查看安装与版本</button>') + '</div>' : '') + '</div></div>').join('') || '<div class="empty-tip"><strong>还没有活动记录</strong>连接组织或安装智能体后，可以在这里查看每一步的结果。</div>');
+                    container.querySelectorAll('button[data-act]').forEach(button => {
+                        button.onclick = () => {
+                            if (button.dataset.act === 'agents') clearAgentBrand();
+                            switchPage(button.dataset.act);
+                            document.getElementById('pageTitle').focus({ preventScroll: true });
+                        };
+                    });
                 } catch (error) { showToast('活动加载失败：' + error.message, 'error'); }
                 finally { activitiesLoading = false; }
             }
@@ -531,6 +567,19 @@
                 if (!/^https?:\/\//i.test(url || '')) return;
                 if (window.ywmDesktop) await window.ywmDesktop.openExternal(url);
                 else window.open(url, '_blank', 'noopener');
+            }
+            function workspaceUrl(agentID) {
+                try {
+                    const url = new URL(latestState?.gateway_base || '');
+                    if (!['http:', 'https:'].includes(url.protocol)) return '';
+                    url.pathname = url.pathname.replace(/\/?$/, '/');
+                    if (agentID) url.searchParams.set('agent', agentID);
+                    return url.href;
+                } catch { return ''; }
+            }
+            async function exportDiagnostics() {
+                if (!window.ywmDesktop) return;
+                if (await window.ywmDesktop.diagnostics()) showToast('诊断摘要已保存', 'success');
             }
 
             function defaultGateway() {
@@ -548,38 +597,65 @@
                 if (s.configured) {
                     els.stateCard.innerHTML =
                         '<h2>' + (s.connected ? '这台设备已连接组织' : '正在恢复组织连接') + '</h2>' +
-                        '<div class="card-desc">' + (s.connected ? '可以安装智能体，并在组织工作台发送任务。' : '请检查网络或组织地址；已安装的智能体会保留。') + '</div>' +
+                        '<div class="card-desc">' + (s.connected ? '可以安装智能体，并在组织工作台发送任务。' : '客户端正在自动重连，最长每 30 秒尝试一次。请检查网络和组织地址；如使用代理，请确认代理允许访问组织地址。') + '</div>' +
                         '<div class="info-row"><span class="info-label">连接状态</span><span class="info-value">' +
                         (s.connected ? '<span class="chip green">已连接</span>' : '<span class="chip">未连接</span>') +
                         '</span></div>' +
                         '<div class="info-row"><span class="info-label">组织地址</span><span class="info-value">' + escapeHtml(s.gateway_base || s.gateway || '—') + '</span></div>' +
                         '<details class="state-details"><summary>查看连接与配置详情</summary><div class="info-row"><span class="info-label">设备标识</span><span class="info-value mono">' + escapeHtml(s.connector_id || '—') + '</span></div>' +
                         '<div class="info-row"><span class="info-label">配置文件</span><span class="info-value mono">' + escapeHtml(s.config_path || '—') + '</span></div>' +
-                        '<div class="form-hint">需要更换组织时，请前往「设置 → 更换组织／重新接入」。</div></details>';
+                        '<div class="form-hint">需要更换组织时，请前往「设置 → 更换组织／重新接入」。</div></details>' +
+                        (!s.connected ? '<div class="connection-actions"><button class="btn btn-ghost" data-recovery="check">重新检查状态</button><button class="btn btn-ghost" data-recovery="settings">连接设置</button>' +
+                            (window.ywmDesktop ? '<button class="btn btn-ghost" data-recovery="diagnostics">导出诊断摘要</button>' : '') + '</div>' : '');
+                    els.stateCard.querySelectorAll('[data-recovery]').forEach(button => {
+                        button.onclick = () => runAction(button, async () => {
+                            if (button.dataset.recovery === 'check') await loadState(true);
+                            else if (button.dataset.recovery === 'diagnostics') await exportDiagnostics();
+                            else switchPage('settings');
+                        });
+                    });
                 } else {
                     els.stateCard.innerHTML =
                         '<ol class="setup-progress" aria-label="接入进度"><li id="setupConnect" class="current"><b>1</b>连接组织</li><li id="setupApprove"><b>2</b>等待审批</li><li><b>3</b>开始使用</li></ol><div class="pair-fields">' +
                         '<h2>连接你的组织</h2>' +
                         '<div class="card-desc">输入管理员提供的组织地址和配对码，批准后自动完成接入。</div>' +
                         '<label for="pairGateway">组织地址</label>' +
-                        '<div class="form-row"><input type="url" id="pairGateway" placeholder="例如 https://agentmatrix.top:8443" autocomplete="off"></div>' +
-                        '<div class="form-hint">使用管理员提供的完整地址；如果带端口，请一并保留。</div>' +
+                        '<div class="form-row"><input type="url" id="pairGateway" placeholder="例如 https://gateway.example.com:8443" autocomplete="off" aria-describedby="pairGatewayHint"></div>' +
+                        '<div class="form-hint" id="pairGatewayHint">使用管理员提供的完整地址；如果带端口，请一并保留。</div>' +
                         '<label for="pairCode">配对码</label><div class="form-row"><input type="text" id="pairCode" placeholder="输入配对码" autocomplete="off"></div>' +
                         '<label for="pairName">设备名称</label>' +
                         '<div class="form-row">' +
                         '<input type="text" id="pairName" aria-label="设备名称" placeholder="设备名称（默认本机名称）" autocomplete="off">' +
                         '<button class="btn btn-primary" id="pairBtn">连接组织</button>' +
                         '</div>' +
-                        '<div class="connection-stage" id="pairStage" role="status" hidden></div><button class="btn btn-ghost" id="cancelPairBtn" hidden>取消接入</button>' +
+                        '<div class="connection-stage" id="pairStage" role="status" hidden></div>' +
+                        '<div class="pair-actions"><button class="btn btn-ghost" id="retryPairBtn" hidden>检查审批状态</button><button class="btn btn-ghost" id="cancelPairBtn" hidden>取消接入</button></div>' +
                         '<div class="section-error" id="pairError" role="alert"></div></div>';
                     document.getElementById('pairGateway').value = defaultGateway();
                     document.getElementById('pairBtn').addEventListener('click', doPair);
                     ['pairGateway','pairCode','pairName'].forEach(id => document.getElementById(id).addEventListener('keydown', event => {
                         if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); document.getElementById('pairBtn').click(); }
                     }));
-                    document.getElementById('pairName').value = s.hostname || '';
+                    ['pairGateway','pairCode'].forEach(id => document.getElementById(id).addEventListener('input', () => {
+                        const field = document.getElementById(id);
+                        if (field.value.trim()) {
+                            field.removeAttribute('aria-invalid');
+                            if (id === 'pairGateway') field.setAttribute('aria-describedby', 'pairGatewayHint');
+                            else field.removeAttribute('aria-describedby');
+                        }
+                        const remaining = [['pairGateway', '组织地址'], ['pairCode', '配对码']]
+                            .filter(([fieldID]) => document.getElementById(fieldID).getAttribute('aria-invalid') === 'true').map(([, label]) => label);
+                        showError(document.getElementById('pairError'), remaining.length ? '请填写' + remaining.join('和') : '');
+                    }));
+                    document.getElementById('pairName').value = s.connector_id || s.hostname || '';
+                    document.getElementById('retryPairBtn').onclick = async () => {
+                        try { await api('/api/pair', jsonOpts('POST', { resume: true })); await loadState(true); }
+                        catch (error) { showToast(error.message, 'error'); }
+                    };
                     document.getElementById('cancelPairBtn').onclick = async () => {
-                        try { await api('/api/pair/cancel', { method: 'POST' }); await loadState(); }
+                        if (latestState?.pairing?.request_id && !await confirmModal('撤回接入申请',
+                            '撤回后需要新的配对码才能重新申请。若管理员已批准，请在设置中更换组织。', '撤回申请')) return;
+                        try { await api('/api/pair/cancel', { method: 'POST' }); await loadState(true); }
                         catch (error) { showToast(error.message, 'error'); }
                     };
                     pairRendered = true;
@@ -592,7 +668,31 @@
                 const code = document.getElementById('pairCode').value.trim();
                 const name = document.getElementById('pairName').value.trim();
                 const errEl = document.getElementById('pairError');
-                if (!gateway || !code) { showError(errEl, '请填写组织地址和配对码'); document.getElementById(!gateway ? 'pairGateway' : 'pairCode').focus(); return; }
+                const missing = [];
+                [['pairGateway', gateway, '组织地址'], ['pairCode', code, '配对码']].forEach(([id, value, label]) => {
+                    const field = document.getElementById(id);
+                    if (!value) {
+                        missing.push(label);
+                        field.setAttribute('aria-invalid', 'true');
+                        field.setAttribute('aria-describedby', (id === 'pairGateway' ? 'pairGatewayHint ' : '') + 'pairError');
+                    } else field.removeAttribute('aria-invalid');
+                });
+                if (missing.length) { showError(errEl, '请填写' + missing.join('和')); document.getElementById(!gateway ? 'pairGateway' : 'pairCode').focus(); return; }
+                let gatewayError = '';
+                try {
+                    const url = new URL(gateway);
+                    if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol) || url.username || url.password) {
+                        gatewayError = '组织地址只支持 HTTP(S) 或 WS(S)，且不能包含用户名或密码';
+                    }
+                } catch { gatewayError = '请填写完整的组织地址，例如 https://gateway.example.com:8443'; }
+                if (gatewayError) {
+                    const field = document.getElementById('pairGateway');
+                    field.setAttribute('aria-invalid', 'true');
+                    field.setAttribute('aria-describedby', 'pairGatewayHint pairError');
+                    showError(errEl, gatewayError);
+                    field.focus();
+                    return;
+                }
                 const btn = document.getElementById('pairBtn');
                 if (btn.disabled) return;
                 pairSubmitting = true;
@@ -624,6 +724,24 @@
             function connTypeOf(x) { return x.conn_type === 'http' || x.conn_type === 'ws' ? x.conn_type : 'stdio'; }
 
             let agentsCache = [];
+            let agentBrandFilter = null;
+            function clearAgentBrand() {
+                agentBrandFilter = null;
+                document.getElementById('agentBrandContext').hidden = true;
+                document.getElementById('agentSearch').value = '';
+                document.getElementById('agentFilter').value = 'all';
+                renderAgents(agentsCache);
+            }
+            function showProductAgents(brandID, name) {
+                agentBrandFilter = brandID || null;
+                document.getElementById('agentBrandContext').hidden = !brandID;
+                document.getElementById('agentBrandLabel').textContent = '正在查看「' + name + '」的智能体';
+                document.getElementById('agentSearch').value = '';
+                document.getElementById('agentFilter').value = 'all';
+                renderAgents(agentsCache);
+                switchPage('agents');
+                document.getElementById('pageTitle').focus({ preventScroll: true });
+            }
 
             function retryHint(a) {
                 if (!a.retry_at) return '';
@@ -645,23 +763,25 @@
                 agentsCache = agents;
                 const query = document.getElementById('agentSearch').value.trim().toLowerCase();
                 const filter = document.getElementById('agentFilter').value;
-                const visible = agents.filter(a => (!query || ((a.name || '') + ' ' + a.agent_id).toLowerCase().includes(query)) && (filter === 'all' || (filter === 'running' ? a.state === 'running' : a.state !== 'running')));
+                const visible = agents.filter(a => (!agentBrandFilter || a.brand_id === agentBrandFilter) && (!query || ((a.name || '') + ' ' + a.agent_id).toLowerCase().includes(query)) && (filter === 'all' || (filter === 'running' ? a.state === 'running' : a.state !== 'running')));
                 document.getElementById('agentCount').textContent = '显示 ' + visible.length + ' / ' + agents.length + ' 个智能体';
                 els.agentEmpty.style.display = visible.length ? 'none' : '';
                 els.agentEmpty.innerHTML = agents.length ? '<strong>没有匹配的智能体</strong>换个关键词或调整状态筛选试试。' : '<strong>还没有智能体</strong>前往智能体中心安装，或由管理员分配到这台设备。';
+                document.getElementById('agentCatalogLink').className = 'btn ' + (agents.length ? 'btn-ghost' : 'btn-primary');
                 renderList(els.agentRows, visible.map(a =>
                     '<article class="agent-tile" data-item="' + escapeAttr(a.agent_id) + '"><h3>' + escapeHtml(a.name || a.agent_id) + '</h3>' + stateCell(a) +
                     '<div class="row-actions">' +
-                    (a.state !== 'running' ? '<button data-act="retry" data-id="' + escapeAttr(a.agent_id) + '">重试</button>' : '') +
-                    (a.state === 'running' ? '<button data-act="chat">打开组织对话</button>' : '') + '</div>' +
+                    (['failed','stopped'].includes(a.state) ? '<button class="btn-primary" data-act="retry" data-id="' + escapeAttr(a.agent_id) + '">重试</button>' : '') +
+                    (a.state === 'running' && latestState?.connected ? '<button class="btn-primary" data-act="chat" data-id="' + escapeAttr(a.agent_id) + '">在工作台对话</button>' : '') +
+                    (a.state === 'failed' ? '<button data-act="edit" data-id="' + escapeAttr(a.agent_id) + '" data-cmd="' + escapeAttr(a.launch_cmd_source === 'override' ? a.launch_cmd : '') + '">' + (connTypeOf(a) === 'stdio' ? '修改启动命令' : '修改服务地址') + '</button>' : '') + '</div>' +
                     '<details><summary>高级信息与操作</summary><div class="cell-sub">' + escapeHtml(a.agent_id) + ' · ' + connTypeOf(a) + '</div><pre>' + escapeHtml(a.launch_cmd || '—') + '</pre>' +
                     '<div class="row-actions">' +
-                    '<button data-act="edit" data-id="' + escapeAttr(a.agent_id) + '" data-cmd="' + escapeAttr(a.launch_cmd_source === 'override' ? a.launch_cmd : '') + '">编辑启动命令</button>' +
+                    '<button data-act="edit" data-id="' + escapeAttr(a.agent_id) + '" data-cmd="' + escapeAttr(a.launch_cmd_source === 'override' ? a.launch_cmd : '') + '">' + (connTypeOf(a) === 'stdio' ? '修改启动命令' : '修改服务地址') + '</button>' +
                     '<button data-act="remove" data-id="' + escapeAttr(a.agent_id) + '" data-name="' + escapeAttr(a.name || a.agent_id) + '" class="danger">移除</button>' +
                     '</div></details></article>').join(''));
                 els.agentRows.querySelectorAll('button').forEach(btn => {
                     btn.onclick = () => runAction(btn, async () => {
-                        if (btn.dataset.act === 'chat') await openExternal(latestState?.gateway_base);
+                        if (btn.dataset.act === 'chat') await openExternal(workspaceUrl(btn.dataset.id));
                         else if (btn.dataset.act === 'edit') openCmdForm(btn.dataset.id, btn.dataset.cmd);
                         else if (btn.dataset.act === 'retry') await retryAgent(btn.dataset.id);
                         else await removeAgent(btn.dataset.id, btn.dataset.name);
@@ -680,8 +800,9 @@
             }
 
             async function removeAgent(id, name) {
-                const ok = await confirmModal('移除 智能体', '将 智能体「' + name + '」（' + id + '）从本机 Connector 移除？移除后需重新添加。', '移除');
+                const ok = await confirmModal('移除智能体', '将智能体「' + name + '」从这台设备移除？移除后需重新添加。', '移除');
                 if (!ok) return;
+                showError(els.agentsError, '');
                 try {
                     await api('/api/agents/' + encodeURIComponent(id), { method: 'DELETE' });
                     showToast('已移除', 'success');
@@ -691,14 +812,24 @@
                 }
             }
 
-            let cmdAgentID = null;
+            let cmdAgentID = null, cmdInitialValue = '', cmdInitialSource = null;
             function openCmdForm(agentID, currentCmd) {
                 cmdAgentID = agentID;
                 const a = agentsCache.find(x => x.agent_id === agentID);
                 const stdio = connTypeOf(a || {}) === 'stdio';
-                els.cmdAgentLabel.textContent = '智能体：' + agentID;
-                els.cmdLabel.textContent = stdio ? '启动命令覆盖' : '服务地址覆盖';
-                els.cmdInput.value = currentCmd || '';
+                els.cmdAgentLabel.textContent = '智能体：' + (a?.name || agentID);
+                document.getElementById('commandTitle').textContent = stdio ? '修改启动命令' : '修改服务地址';
+                const fieldName = stdio ? '启动命令' : '服务地址';
+                els.cmdLabel.textContent = fieldName;
+                els.cmdInput.placeholder = '留空则恢复默认' + fieldName;
+                els.cmdInput.value = currentCmd || a?.launch_cmd || '';
+                cmdInitialValue = els.cmdInput.value.trim();
+                cmdInitialSource = a?.launch_cmd_source;
+                document.getElementById('cmdScopeHint').textContent = cmdInitialSource === 'override'
+                    ? '当前使用本机' + fieldName + '覆盖，仅影响这台设备。留空保存可恢复组织或客户端默认配置。'
+                    : cmdInitialSource === 'brand'
+                        ? '当前使用组织提供的' + fieldName + '。保持原值会继续跟随组织更新；修改后仅在这台设备覆盖。留空保存可恢复默认配置。'
+                        : '当前使用客户端默认' + fieldName + '。保持原值会继续使用默认配置；修改后仅在这台设备覆盖。留空保存可恢复默认配置。';
                 els.cmdOverlay.classList.add('open');
             }
 
@@ -829,57 +960,68 @@
                     const remote = e.remote_version;
                     const canUpgrade = installed && remote && versionGt(remote, installed);
                     const localRun = e.local_run || {};
+                    const productName = e.name || e.brand;
+                    const instances = agentsCache.filter(a => e.brand_id && a.brand_id === e.brand_id);
+                    const canChat = latestState?.connected && instances.length === 1 && instances[0].state === 'running';
                     const logo = e.logo_url
-                        ? '<img src="' + escapeAttr(e.logo_url) + '" alt="" style="width:22px;height:22px;border-radius:6px;flex-shrink:0">'
-                        : '<span style="width:22px;height:22px;border-radius:6px;flex-shrink:0;background:var(--border);display:inline-block"></span>';
-                    let localCell, actions = '';
+                        ? '<img class="product-logo" src="' + escapeAttr(e.logo_url) + '" alt="">'
+                        : '<span class="product-logo" aria-hidden="true">' + escapeHtml(Array.from(productName)[0] || '智') + '</span>';
+                    let localCell, actions = '', more = '';
                     if (kind === 'web' || kind === 'app') {
-                        localCell = '<span class="cell-sub">—</span>';
-                        actions = e.brand_id ? '<button data-act="open" data-id="' + escapeAttr(e.brand_id) + '">打开</button>' : '';
+                        localCell = '<span class="cell-sub">' + (kind === 'web' ? '网页应用' : '桌面应用') + '</span>';
+                        actions = e.brand_id ? '<button class="btn-primary" data-act="open" data-id="' + escapeAttr(e.brand_id) + '">打开</button>' : '';
                     } else {
                         if (installed) {
-                            localCell = '<span class="chip green">已装 ' + escapeHtml(installed) + '</span>';
+                            localCell = '<span class="chip green">已安装 · ' + (e.has_instance ? '已启用' : '未启用') + '</span><div class="cell-sub">当前安装 ' + escapeHtml(installed) + '</div>';
                             if (e.has_instance) localCell += '<div class="cell-sub">' +
-                                ('已启用，可在工作台使用' + (e.runtime_version && e.runtime_version !== installed ? ' · 当前运行 ' + escapeHtml(e.runtime_version) : '')) + '</div>';
-                            if (localRun.running) localCell += '<div class="cell-sub" style="color:var(--success)">本地运行中</div>';
+                                ((instances.some(a => a.state !== 'running') ? '部分智能体需要关注' : '可在「我的智能体」查看运行状态') + (e.runtime_version && e.runtime_version !== installed ? ' · 当前运行 ' + escapeHtml(e.runtime_version) : '')) + '</div>';
+                            if (localRun.running) localCell += '<div class="cell-sub" style="color:var(--success-text)">本机独立运行中</div>';
                         } else if (e.has_instance || e.external) {
                             // 外部目录装着（或装过）——它就是装了的，探测到的路径与运行版本都显示
                             const ext = e.external || {};
                             localCell = '<span class="chip amber">外部安装' +
                                 (e.runtime_version || ext.version ? ' · 运行 v' + escapeHtml(e.runtime_version || ext.version) : '') + '</span>' +
                                 (ext.path ? '<div class="cell-sub" title="点击复制">' + escapeHtml(ext.path) + '</div>' : '') +
-                                (!e.has_instance ? '<div class="cell-sub">实例未运行（探测记忆）</div>' : '');
+                                (!e.has_instance ? '<div class="cell-sub">当前未启用，保留上次检测到的安装位置</div>' : '');
                         } else {
-                            localCell = '<span class="chip">未安装</span>';
+                            localCell = e.incompatible ? '<span class="chip amber">不兼容本机</span>' : '<span class="chip">未安装</span>';
                         }
-                        if (!installed && remote) actions += '<button data-act="install" data-brand="' + escapeAttr(e.brand) + '" data-ver="' + escapeAttr(remote) + '" class="btn-primary">' + (e.has_instance ? '纳管安装 ' : '安装并启用 ') + escapeHtml(remote) + '</button> ';
-                        if (canUpgrade) actions += '<button data-act="install" data-brand="' + escapeAttr(e.brand) + '" data-ver="' + escapeAttr(remote) + '">升级到 ' + escapeHtml(remote) + '</button> ';
-                        if (e.has_instance) actions += '<button data-act="chat" class="btn-primary">打开组织工作台</button>';
-                        if (!installed && remote && e.external && e.external.path) actions += '<button data-act="inplace" data-brand="' + escapeAttr(e.brand) + '" data-ver="' + escapeAttr(remote) + '" data-path="' + escapeAttr(e.external.path) + '" class="danger">原地更新此路径</button> ';
+                        if (e.has_instance) {
+                            actions = canChat
+                                ? '<button data-act="chat" data-id="' + escapeAttr(instances[0].agent_id) + '" class="btn-primary">在工作台对话</button>'
+                                : '<button data-act="agents" data-brand-id="' + escapeAttr(e.brand_id || '') + '" data-name="' + escapeAttr(productName) + '" class="btn-primary">' + (instances.length > 1 ? '选择智能体（' + instances.length + '）' : '查看智能体状态') + '</button>';
+                        } else if (installed) {
+                            actions = '<button data-act="instantiate" data-brand="' + escapeAttr(e.brand) + '" class="btn-primary">启用智能体</button>';
+                        } else if (remote && !e.incompatible) {
+                            actions = '<button data-act="install" data-brand="' + escapeAttr(e.brand) + '" data-ver="' + escapeAttr(remote) + '" class="btn-primary">安装并启用</button>';
+                        }
+                        if (!installed && remote && e.has_instance && !e.incompatible) more += '<button data-act="install" data-brand="' + escapeAttr(e.brand) + '" data-ver="' + escapeAttr(remote) + '">安装到产品目录并接管</button>';
+                        if (canUpgrade) more += '<button data-act="install" data-brand="' + escapeAttr(e.brand) + '" data-ver="' + escapeAttr(remote) + '">升级到 ' + escapeHtml(remote) + '</button>';
+                        if (!installed && remote && !e.incompatible && e.external && e.external.path) more += '<button data-act="inplace" data-brand="' + escapeAttr(e.brand) + '" data-ver="' + escapeAttr(remote) + '" data-path="' + escapeAttr(e.external.path) + '">就地更新（自动备份）</button>';
                         if (installed) {
-                            if (!e.has_instance) actions += '<button data-act="instantiate" data-brand="' + escapeAttr(e.brand) + '">启用智能体</button> ';
-                            actions += '<details class="product-advanced"><summary>更多</summary>';
-                            actions += localRun.running
-                                ? '<button data-act="lrstop" data-brand="' + escapeAttr(e.brand) + '">停止本地</button> '
-                                : '<button data-act="lrstart" data-brand="' + escapeAttr(e.brand) + '">本地起</button> ';
-                            actions += '<button data-act="uninstall" data-brand="' + escapeAttr(e.brand) + '" class="danger">卸载</button></details>';
+                            more += localRun.running
+                                ? '<button data-act="lrstop" data-brand="' + escapeAttr(e.brand) + '">停止本机独立运行</button>'
+                                : '<button data-act="lrstart" data-brand="' + escapeAttr(e.brand) + '">在本机独立启动</button>';
+                            more += '<button data-act="uninstall" data-brand="' + escapeAttr(e.brand) + '" class="danger">卸载</button>';
                         }
+                        if (more) actions += '<details class="product-advanced"><summary>更多</summary>' + more + '</details>';
                     }
                     const remoteCell = remote
-                        ? '<div>' + escapeHtml(remote) + '</div><div class="cell-sub">' + (e.remote_size ? (e.remote_size / 1048576).toFixed(1) + ' MB' : '') + ' · ' + (e.platform_verified ? '支持本机平台' : '未标注平台') + '</div>'
-                        : (e.incompatible ? '<span class="chip amber">暂无兼容本机的安装包</span>' : installed ? '<span class="cell-sub">仅本机</span>' : '<span class="cell-sub">—</span>');
+                        ? '<div>组织提供版本 ' + escapeHtml(remote) + '</div><div class="cell-sub">' + (e.remote_size ? (e.remote_size / 1048576).toFixed(1) + ' MB · ' : '') + (e.platform_verified ? '支持本机平台' : '未标注平台') + '</div>'
+                        : (e.incompatible ? '' : installed ? '<span class="cell-sub">仅本机</span>' : '<span class="cell-sub">—</span>');
                     return '<article class="product-tile" data-item="' + escapeAttr(e.brand) + '">' +
                         '<div class="product-title">' + logo + '<h3>' + escapeHtml(e.name || e.brand) + '</h3></div>' +
                         '<p class="product-description">' + escapeHtml(e.description || '由组织提供的智能体产品') + '</p>' +
                         '<div>' + localCell + '</div>' +
-                        '<div class="product-meta"><div>' + remoteCell + '</div></div>' +
+                        (remoteCell ? '<div class="product-meta"><div>' + remoteCell + '</div></div>' : '') +
                         '<div class="row-actions">' + (actions || '<span class="cell-sub">' + (e.incompatible ? '请联系管理员提供适用版本' : '暂无可用操作') + '</span>') + '</div></article>';
                 }).join(''));
                 els.productRows.querySelectorAll('button').forEach(btn => {
                     btn.onclick = () => runAction(btn, async () => {
                         const act = btn.dataset.act;
                         if (act === 'open') await launchBrand(btn.dataset.id);
-                        else if (act === 'chat') await openExternal(latestState?.gateway_base);
+                        else if (act === 'chat') await openExternal(workspaceUrl(btn.dataset.id));
+                        else if (act === 'agents') showProductAgents(btn.dataset.brandId, btn.dataset.name);
                         else if (act === 'install') await installRemote(btn.dataset.brand, btn.dataset.ver, btn);
                         else if (act === 'instantiate') await instantiateProduct(btn.dataset.brand);
                         else if (act === 'inplace') await updateInPlace(btn.dataset.brand, btn.dataset.ver, btn.dataset.path, btn);
@@ -906,8 +1048,8 @@
                 if (row && !row.platform_verified && !await confirmModal('确认安装平台', '此旧版安装包未标注系统和架构，请确认管理员提供的是适用于本机的版本。', '确认安装')) return;
                 let enableError = '';
                 if (row && row.has_instance && !row.installed_version) {
-                    const ok = await confirmModal('纳管安装',
-                        '「' + brand + '」当前有实例从外部目录运行。安装后实例将自动切换到产品目录的新副本（旧目录不动，可回退）。继续？',
+                    const ok = await confirmModal('安装到产品目录并接管',
+                        '「' + (row.name || brand) + '」当前有智能体使用外部目录。安装后将切换到产品目录的新副本，原目录会保留。继续？',
                         '安装并切换');
                     if (!ok) return;
                 }
@@ -937,22 +1079,26 @@
             }
 
             async function instantiateProduct(brand) {
+                productOperationError = '';
+                showError(els.productError, '');
                 try {
                     const r = await api('/api/products/' + encodeURIComponent(brand) + '/instantiate', { method: 'POST' });
                     productOperationError = '';
-                    showToast('已接入网关：' + r.agent_id + '（在 智能体 列表可见，启动命令已指向本机安装目录）', 'success', 6000);
+                    showToast('智能体已启用，可在「我的智能体」查看运行状态', 'success', 6000);
                     loadState();
                     loadProducts();
                 } catch (e) {
-                    showToast('接入失败：' + (e.message || e), 'error', 6000);
+                    productOperationError = '启用未完成：' + (e.message || e) + '。检查组织连接后，可再次点击「启用智能体」。';
+                    showError(els.productError, productOperationError);
                 }
             }
 
             async function updateInPlace(brand, version, destPath, btn) {
-                const ok = await confirmModal('原地更新',
-                    '把 ' + brand + ' ' + version + ' 直接更新到外部路径？\n\n' + destPath +
+                const name = catalogCache.find(item => item.brand === brand)?.name || brand;
+                const ok = await confirmModal('就地更新（自动备份）',
+                    '把「' + name + '」升级到 ' + version + '，直接更新到以下路径？\n\n' + destPath +
                     '\n\n原目录会整体备份为 .bak-<时间戳>，本品牌实例将停止→换文件→自动重启；启动异常时可人工把备份目录改回原名回滚。',
-                    '原地更新');
+                    '备份并更新');
                 if (!ok) return;
                 if (btn) { btn.disabled = true; btn.textContent = '更新中…'; }
                 try {
@@ -970,9 +1116,9 @@
                 if (op === 'start') {
                     const row = catalogCache.find(x => x.brand === brand);
                     if (row && row.has_instance) {
-                        const ok = await confirmModal('本地运行',
-                            '「' + brand + '」已有网关实例在运行。同产品双开可能端口冲突或数据库锁竞争，确认要本地再起一份？',
-                            '仍然本地起');
+                        const ok = await confirmModal('在本机独立启动',
+                            '「' + (row.name || brand) + '」已有启用的智能体。再启动一份可能出现端口冲突或数据占用，仍要启动？',
+                            '仍然启动');
                         if (!ok) return;
                     }
                 }
@@ -987,14 +1133,18 @@
             }
 
             async function uninstallProduct(brand) {
-                const ok = await confirmModal('卸载产品', '卸载「' + brand + '」？本机安装目录将被删除；已接入网关的实例会保留但将无法启动。', '卸载');
+                const name = catalogCache.find(item => item.brand === brand)?.name || brand;
+                const ok = await confirmModal('卸载智能体产品', '卸载「' + name + '」？本机安装目录将被删除；已启用的智能体会保留，但依赖此目录的智能体将无法启动。', '卸载');
                 if (!ok) return;
+                productOperationError = '';
+                showError(els.productError, '');
                 try {
                     await api('/api/products/' + encodeURIComponent(brand), { method: 'DELETE' });
                     showToast('已卸载', 'success');
                     loadProducts();
                 } catch (e) {
-                    showError(els.productError, '卸载失败：' + (e.message || e));
+                    productOperationError = '卸载失败：' + (e.message || e);
+                    showError(els.productError, productOperationError);
                 }
             }
 
@@ -1004,6 +1154,7 @@
                 if (!file) return;
                 els.pkgInstallBtn.disabled = true;
                 els.pkgStatus.textContent = '上传并安装中…（' + (file.size / 1048576).toFixed(1) + ' MB）';
+                productOperationError = '';
                 showError(els.productError, '');
                 try {
                     const buf = await file.arrayBuffer();
@@ -1018,7 +1169,8 @@
                     loadProducts();
                 } catch (e) {
                     els.pkgStatus.textContent = '';
-                    showError(els.productError, '安装失败：' + (e.message || e));
+                    productOperationError = '安装失败：' + (e.message || e);
+                    showError(els.productError, productOperationError);
                 } finally {
                     els.pkgInstallBtn.disabled = false;
                     els.pkgFile.value = '';
@@ -1061,9 +1213,36 @@
                     const stage = document.getElementById('pairStage');
                     if (stage) {
                         stage.hidden = !s.pairing || s.pairing.status === 'idle';
-                        stage.textContent = s.pairing?.status === 'pending' ? '接入请求已提交，等待管理员批准。批准后自动完成接入。' : s.pairing?.status === 'failed' ? s.pairing.error : s.pairing?.status === 'done' ? '接入成功，正在建立连接。' : '正在连接组织…';
+                        const pairing = s.pairing || {};
+                        const asynchronous = !!pairing.request_id;
+                        const details = [];
+                        if (pairing.status === 'failed') details.push(pairing.error || '接入失败，请重新申请。');
+                        else if (pairing.cancelling) details.push('正在撤回申请，联网后会自动确认撤回结果。');
+                        else if (pairing.status === 'pending') details.push(asynchronous
+                            ? '申请已受理，可以关闭客户端。设备离线期间管理员仍可审批，重新打开客户端后会自动检查结果。'
+                            : '网关需要在线审批，请保持客户端运行，等待管理员批准。');
+                        else if (pairing.status === 'done') details.push('接入成功，正在建立连接。');
+                        else if (pairing.status === 'connecting') details.push('正在连接组织…');
+                        if (asynchronous) details.push('申请编号：' + pairing.request_id);
+                        if (asynchronous && pairing.expires_at) details.push('审批截止：' + new Date(pairing.expires_at).toLocaleString());
+                        if (pending && pairing.error) details.push(pairing.error);
+                        const message = details.join('\n');
+                        if (stage.textContent !== message) stage.textContent = message;
+                        stage.classList.toggle('is-error', pairing.status === 'failed');
+                        for (const id of ['pairName', 'pairCode', 'pairGateway']) document.getElementById(id).disabled = pending;
+                        if (pending) {
+                            document.getElementById('pairCode').value = '';
+                            if (s.gateway_base) document.getElementById('pairGateway').value = s.gateway_base;
+                            if (s.connector_id) document.getElementById('pairName').value = s.connector_id;
+                        }
                         document.getElementById('pairBtn').disabled = pending || pairSubmitting;
-                        document.getElementById('cancelPairBtn').hidden = !pending;
+                        const retry = document.getElementById('retryPairBtn');
+                        retry.hidden = !pending || !(asynchronous || pairing.error || pairing.cancelling);
+                        retry.disabled = !pairing.retry_at;
+                        retry.textContent = pairing.error || pairing.cancelling ? '立即重试' : '检查审批状态';
+                        const cancel = document.getElementById('cancelPairBtn');
+                        cancel.hidden = !pending || !!pairing.cancelling;
+                        cancel.textContent = asynchronous ? '撤回申请' : '取消接入';
                         document.getElementById('setupConnect').className = s.pairing?.status === 'pending' ? 'complete' : 'current';
                         document.getElementById('setupApprove').className = s.pairing?.status === 'pending' ? 'current' : '';
                     }
@@ -1076,7 +1255,6 @@
                     document.getElementById('settingsGateway').textContent = s.configured ? s.gateway_base : '尚未连接组织';
                     document.getElementById('resetConnectionBtn').disabled = !s.configured;
                     renderAgents(s.agents || []);
-                    showError(els.agentsError, '');
                     els.addCard.style.display = s.configured ? '' : 'none';
                     els.productCard.style.display = '';
                     const dl = document.getElementById('docsLink');
@@ -1107,21 +1285,29 @@
             els.addBtn.addEventListener('click', doAdd);
             document.getElementById('agentSearch').addEventListener('input', () => renderAgents(agentsCache));
             document.getElementById('agentFilter').addEventListener('change', () => renderAgents(agentsCache));
+            document.getElementById('clearAgentBrand').onclick = clearAgentBrand;
             document.getElementById('productSearch').addEventListener('input', renderProducts);
             document.getElementById('productFilter').addEventListener('change', renderProducts);
             document.getElementById('refreshProducts').onclick = loadProducts;
             document.getElementById('retryState').onclick = () => loadState(true);
-            document.getElementById('attentionCard').addEventListener('click', () => { document.getElementById('agentFilter').value = 'attention'; renderAgents(agentsCache); });
+            document.getElementById('attentionCard').addEventListener('click', () => { clearAgentBrand(); document.getElementById('agentFilter').value = 'attention'; renderAgents(agentsCache); });
             els.productsDirInput.addEventListener('input', () => { directoryDirty = true; document.getElementById('directoryHint').textContent = '有未保存的修改，点击保存后生效。'; });
             document.getElementById('revertDirectory').onclick = () => { directoryDirty = false; els.productsDirInput.value = savedDirectory; document.getElementById('directoryHint').textContent = '已恢复当前安装位置'; };
 
             els.cmdCancel.addEventListener('click', () => els.cmdOverlay.classList.remove('open'));
             els.cmdOk.addEventListener('click', () => runAction(els.cmdOk, async () => {
                 if (!cmdAgentID) return;
+                const target = els.cmdInput.value.trim();
+                // Merely reviewing an effective default must not pin a local override.
+                if (target === cmdInitialValue || (!target && cmdInitialSource !== 'override')) {
+                    els.cmdOverlay.classList.remove('open');
+                    showToast(cmdInitialSource === 'override' ? '本机覆盖未更改' : '继续使用默认配置', 'success');
+                    return;
+                }
                 try {
                     await api('/api/agents/' + encodeURIComponent(cmdAgentID),
-                        jsonOpts('PUT', { launch_cmd: els.cmdInput.value.trim() }));
-                    showToast('启动命令已保存', 'success');
+                        jsonOpts('PUT', { launch_cmd: target }));
+                    showToast(!target ? '已恢复默认配置' : connTypeOf(agentsCache.find(a => a.agent_id === cmdAgentID) || {}) === 'stdio' ? '本机启动命令已保存' : '本机服务地址已保存', 'success');
                     els.cmdOverlay.classList.remove('open');
                     loadState();
                 } catch (e) {
@@ -1163,8 +1349,8 @@
 
             document.querySelectorAll('[data-page]').forEach(button => button.addEventListener('click', () => switchPage(button.dataset.page)));
             document.getElementById('refreshActivities').onclick = loadActivities;
-            document.getElementById('openChatBtn').onclick = () => openExternal(latestState?.gateway_base);
-            document.getElementById('viewActiveTasks').onclick = () => openExternal(latestState?.gateway_base);
+            document.getElementById('openChatBtn').onclick = () => openExternal(workspaceUrl());
+            document.getElementById('viewActiveTasks').onclick = () => openExternal(workspaceUrl());
             document.getElementById('resetConnectionBtn').onclick = async () => {
                 if (!await confirmModal('更换组织', '本机智能体会停止，旧连接配置会备份。安装的产品文件会保留，是否继续？', '重新接入')) return;
                 try { await api('/api/connection/reset', { method: 'POST' }); lastConfigured = null; pairRendered = false; brandsLoaded = false; switchPage('overview'); showToast('正在切换到接入页面'); }
@@ -1185,11 +1371,11 @@
                 ['startAtLogin', 'closeToTray'].forEach(key => document.getElementById(key).onchange = async event => {
                     try { await window.ywmDesktop.settings({ [key]: event.target.checked }); } catch (error) { event.target.checked = !event.target.checked; showToast(error.message, 'error'); }
                 });
-                document.getElementById('restartCore').onclick = async () => {
-                    if (!await confirmModal('重启后台服务', '运行中的智能体任务将中断，确认重启？', '重启')) return;
-                    try { await window.ywmDesktop.restartCore(); showToast('正在重启后台服务'); } catch (error) { showToast(error.message, 'error'); }
-                };
-                document.getElementById('exportDiagnostics').onclick = async () => { try { if (await window.ywmDesktop.diagnostics()) showToast('诊断摘要已保存'); } catch (error) { showToast(error.message, 'error'); } };
+                document.getElementById('restartCore').onclick = () => runAction(document.getElementById('restartCore'), async () => {
+                    const result = await window.ywmDesktop.restartCore();
+                    if (result?.status === 'restarting') showToast('正在重启后台服务');
+                });
+                document.getElementById('exportDiagnostics').onclick = () => runAction(document.getElementById('exportDiagnostics'), exportDiagnostics);
             }
             loadState();
             setInterval(() => { if (!document.hidden) loadState(); }, 5000);

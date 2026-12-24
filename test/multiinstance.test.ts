@@ -84,6 +84,13 @@ class Conn {
     this.ws.send(JSON.stringify(msg));
   }
 
+  async response(id: string): Promise<proto.Message> {
+    for (;;) {
+      const message = await this.next();
+      if (message.id === id) return message;
+    }
+  }
+
   next(method?: string, timeoutMs = 5000): Promise<proto.Message> {
     const idx = this.buffer.findIndex((m) => method === undefined || m.method === method);
     if (idx !== -1) {
@@ -112,14 +119,13 @@ async function startGw(instanceID: string, db: Db): Promise<Running> {
   const port = (server.address() as AddressInfo).port;
   return {
     base: `ws://localhost:${port}`,
-    close: () =>
-      new Promise<void>((resolve) => {
-        server.closeAllConnections();
-        server.close(() => {
-          // 关掉 bus 的 Redis 连接，否则测试进程无法退出
-          void hub.bus?.stop().catch(() => {}).then(() => resolve());
-        });
-      }),
+    close: async () => {
+      hub.shutdown();
+      await hub.waitForAllSessionWrites();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await hub.bus?.stop();
+    },
   };
 }
 
@@ -184,7 +190,7 @@ test("two instances route tasks via redis bus", async (t) => {
       status: "accepted",
       task_id: taskID,
     } satisfies proto.TaskAcceptResult));
-    const accept = await admin.next();
+    const accept = await admin.response("req-1");
     assert.equal(accept.id, "req-1");
     assert.equal((accept.result as proto.TaskAcceptResult).status, "accepted");
 

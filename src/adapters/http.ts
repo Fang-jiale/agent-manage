@@ -1,5 +1,6 @@
 import * as proto from "../protocol.ts";
 import { AsyncQueue, type LocalAgentAdapter, type LocalAgentEvent } from "./types.ts";
+import { initializationTimeoutMs } from "./initialization.ts";
 
 // HTTPAdapter talks to a local agent over HTTP + SSE.
 export class HTTPAdapter implements LocalAgentAdapter {
@@ -17,7 +18,8 @@ export class HTTPAdapter implements LocalAgentAdapter {
     }
     baseURL = baseURL.replace(/\/+$/, "");
 
-    const resp = await fetch(`${baseURL}/capabilities`);
+    const resp = await fetch(`${baseURL}/capabilities`, { signal: AbortSignal.timeout(initializationTimeoutMs()) });
+    if (!resp.ok) { await resp.body?.cancel(); throw new Error(`local agent capabilities returned HTTP ${resp.status}`); }
     const payload = (await resp.json()) as { capabilities?: proto.Capability[] };
     return new HTTPAdapter(baseURL, payload.capabilities ?? []);
   }

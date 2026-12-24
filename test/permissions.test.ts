@@ -70,6 +70,13 @@ class Conn {
     this.ws.send(JSON.stringify(msg));
   }
 
+  async response(id: string): Promise<proto.Message> {
+    for (;;) {
+      const message = await this.next();
+      if (message.id === id) return message;
+    }
+  }
+
   next(method?: string, timeoutMs = 5000): Promise<proto.Message> {
     const idx = this.buffer.findIndex((m) => method === undefined || m.method === method);
     if (idx !== -1) {
@@ -125,13 +132,15 @@ async function startFixture(t: import("node:test").TestContext): Promise<Fixture
     await db.unassignAgent(id).catch(() => {});
     await db.setNickname(owner, id, null).catch(() => {});
   }
-  const { server } = await createGatewayServer(testConfig(), STATIC_FILE, db, undefined);
+  const { server, hub } = await createGatewayServer(testConfig(), STATIC_FILE, db, undefined);
   await new Promise<void>((resolve) => server.listen(0, resolve));
   const port = (server.address() as AddressInfo).port;
   return {
     base: `ws://localhost:${port}`,
     db,
     close: async () => {
+      hub.shutdown();
+      await hub.waitForAllSessionWrites();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       for (const b of savedBrands) {
@@ -383,7 +392,7 @@ test("progress with foreign agent_id or task_id is ignored", async (t) => {
     const chat = await agentA.next(proto.METHOD_AGENT_CHAT);
     assert.equal(chat.id, "t-1");
     agentA.send(proto.newResponse("t-1", { status: "accepted", task_id: taskID } satisfies proto.TaskAcceptResult));
-    const accept = await userConn.next();
+    const accept = await userConn.response("t-1");
     assert.equal(accept.id, "t-1");
 
     // B 用自己的 agent_id 配 A 的 task_id：任务不属于 B → 忽略
@@ -428,7 +437,8 @@ test("progress with foreign agent_id or task_id is ignored", async (t) => {
     assert.equal(progress.done, true);
 
     userConn.send(proto.newRequest("al-9", proto.METHOD_AGENT_LIST, {}));
-    const listed = await userConn.next();
+    const listed = await userConn.response("al-9");
+    assert.equal(listed.id, "al-9", "agent.list must use its RPC response, observed: " + JSON.stringify(listed));
     assert.equal(listed.error, undefined, JSON.stringify(listed.error));
     const agents = (listed.result as proto.AdminAgentListResult).agents;
     assert.equal(agents.find((a) => a.id === "perm-prog-a")?.status, proto.AGENT_STATUS_ONLINE,

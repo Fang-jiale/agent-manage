@@ -1,24 +1,69 @@
 #!/usr/bin/env node
-// 离线包组装：dist/bundle/*.mjs + static/ + 预置 Node 运行时 → 4 个平台包。
+// 离线包组装：dist/bundle/*.mjs + static/ + 已校验的锁定 Node 运行时 → 4 个平台包。
 // 用法：npm run bundle && node scripts/build-offline.mjs
-// 运行时二进制放在 dist/offline/runtime/{linux-x64,linux-arm64,win-x64}/（不重新下载）。
+// 先用 build-desktop.mjs <target> --prepare-only 准备 runtime-lock.json 指定的运行时。
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BUNDLE = path.join(ROOT, "dist", "bundle");
 const STATIC = path.join(ROOT, "static");
-const RUNTIME = path.join(ROOT, "dist", "offline", "runtime");
 const OUT = path.join(ROOT, "dist", "offline", "packages");
-// 服务端单独发布时复用桌面构建中已按 runtime-lock 校验的 Node 22。
-// 先运行：node scripts/build-desktop.mjs linux-x64-web
+const RUNTIMES = JSON.parse(fs.readFileSync(path.join(ROOT, "desktop", "runtime-lock.json"), "utf8"));
 const serverOnly = process.argv.includes("--server-only");
-const serverRuntime = serverOnly
-  ? path.join(ROOT, "dist", "desktop-resources", "linux-x64-web", "core", "runtime")
-  : path.join(RUNTIME, "linux-x64");
-const serverNodeMajor = serverOnly ? 22 : 18;
+const serverTarget = "linux-x64-web";
+const serverNodeVersion = RUNTIMES[serverTarget]?.version;
+const serverRuntime = path.join(ROOT, "dist", "desktop-resources", serverTarget, "core", "runtime");
+
+function hash(data) { return crypto.createHash("sha256").update(data).digest("hex"); }
+
+function supportedSecurityVersion(version) {
+  const parts = /^(22|24|26)\.(\d+)\.(\d+)$/.exec(version || "");
+  if (!parts) return false;
+  const [major, minor, patch] = parts.slice(1).map(Number);
+  const [minimumMinor, minimumPatch] = { 22: [23, 4], 24: [22, 1], 26: [12, 1] }[major];
+  return minor > minimumMinor || (minor === minimumMinor && patch >= minimumPatch);
+}
+
+// SOURCE.json is evidence of the build inputs, not proof of the copied binary.
+// Compare the binary with its entry in the checksum-verified locked archive as well.
+function verifyPreparedRuntime(target) {
+  const expected = RUNTIMES[target];
+  const prepare = `node scripts/build-desktop.mjs ${target} --prepare-only`;
+  if (!expected || !supportedSecurityVersion(expected.version)) {
+    throw new Error(`运行时 ${target} 未达到 2026-10-21 安全修复版本，请先更新 desktop/runtime-lock.json`);
+  }
+  if (path.basename(expected.archive || "") !== expected.archive || !/^[a-f0-9]{64}$/i.test(expected.sha256 || "")) {
+    throw new Error(`运行时 ${target} 的归档名称或 SHA-256 不合法`);
+  }
+  const dir = path.join(ROOT, "dist", "desktop-resources", target, "core", "runtime");
+  const binary = path.join(dir, target.startsWith("win") ? "node.exe" : "node");
+  const source = path.join(dir, "SOURCE.json");
+  const archive = path.join(ROOT, "dist", "desktop-runtime", expected.archive);
+  for (const file of [binary, source, path.join(dir, "LICENSE"), archive]) {
+    if (!fs.existsSync(file)) throw new Error(`缺少已校验运行时文件：${file}；先运行 ${prepare}`);
+  }
+  let actual;
+  try { actual = JSON.parse(fs.readFileSync(source, "utf8")); }
+  catch { throw new Error(`运行时 ${target} 的 SOURCE.json 无效；请重新运行 ${prepare}`); }
+  for (const key of ["version", "url", "archive", "root", "binary", "sha256"]) {
+    if (actual[key] !== expected[key]) throw new Error(`运行时 ${target} 的 SOURCE.json 与锁文件不符（${key}）；请重新运行 ${prepare}`);
+  }
+  if (hash(fs.readFileSync(archive)) !== expected.sha256.toLowerCase()) {
+    throw new Error(`运行时归档 SHA-256 不匹配：${expected.archive}；请重新准备官方归档`);
+  }
+  const member = `${expected.root}/${expected.binary}`;
+  const bytes = expected.archive.endsWith(".zip")
+    ? execFileSync("unzip", ["-p", archive, member], { maxBuffer: 256 * 1024 * 1024 })
+    : execFileSync("tar", ["-xOf", archive, member], { maxBuffer: 256 * 1024 * 1024 });
+  if (hash(fs.readFileSync(binary)) !== hash(bytes)) {
+    throw new Error(`运行时 ${target} 的实际二进制与锁定归档不符；请重新运行 ${prepare}`);
+  }
+  return { dir, binary, version: expected.version };
+}
 
 const GATEWAY_SERVICE = `[Unit]
 Description=YwMatrix Gateway
@@ -48,7 +93,7 @@ Environment=AGENT_MANAGE_ADMIN_PASSWORD=CHANGE_ME
 WantedBy=multi-user.target
 `;
 
-const SERVER_INSTALL = `# YwMatrix 网关离线安装包（Linux x86_64，自带 Node ${serverNodeMajor} 运行时）
+const SERVER_INSTALL = `# YwMatrix 网关离线安装包（Linux x86_64，自带 Node ${serverNodeVersion} 运行时）
 
 ## 内容
 
@@ -58,7 +103,7 @@ bin/login.mjs     命令行登录取 JWT 的小工具
 bin/client.mjs    AgentClient（网关机上也要跑 agent 时用）
 bin/local-agent.mjs  示例本地 Agent（demo/联调用）
 static/           管理页面（网关按相对路径 ../static 引用，勿移动）
-runtime/node      Node.js ${serverNodeMajor} linux-x64 运行时
+runtime/node      Node.js ${serverNodeVersion} linux-x64 运行时
 ywmatrix-gateway.service   systemd 服务模板
 \`\`\`
 
@@ -77,7 +122,7 @@ sudo chown -R ywmatrix:ywmatrix /opt/ywmatrix
 # 3. 准备 MySQL（8.0+；内网已有则只执行下面 SQL）
 #    CREATE DATABASE IF NOT EXISTS ywmatrix CHARACTER SET utf8mb4;
 #    CREATE USER IF NOT EXISTS 'ywmatrix'@'%' IDENTIFIED BY '强密码';
-#    GRANT ALL PRIVILEGES ON ywmatrix.* TO 'ywmatrix'@'%';
+#    GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX ON ywmatrix.* TO 'ywmatrix'@'%';
 
 # 4. 配置 systemd（替换两处 CHANGE_ME：数据库密码 / admin 初始密码）
 sudo cp /opt/ywmatrix/ywmatrix-gateway.service /etc/systemd/system/
@@ -179,8 +224,8 @@ const CLIENT_README_COMMON = `
   本地可对单个实例做覆盖（比如本机路径不同）
 `;
 
-function clientReadmeLinux(archNote) {
-  return `# YwMatrix AgentClient 终端包（Linux ${archNote}，自带 Node 18 运行时，免安装）
+function clientReadmeLinux(archNote, version) {
+  return `# YwMatrix AgentClient 终端包（Linux ${archNote}，自带 Node ${version} 运行时，免安装）
 
 解压即用，无需装 Node。
 
@@ -215,9 +260,9 @@ sudo systemctl daemon-reload && sudo systemctl enable --now ywmatrix-client
 `;
 }
 
-const CLIENT_README_WIN = `# YwMatrix AgentClient 终端包（Windows x64，自带 Node 18 运行时，免安装）
+const CLIENT_README_WIN = `# YwMatrix AgentClient 终端包（Windows 10/11 x64，自带 Node ${RUNTIMES["win-x64"]?.version} 运行时，免安装）
 
-解压即用，无需装 Node。
+解压即用，无需装 Node。此包不支持 Windows 7；Win7 需使用单独的兼容版。
 
 ## 首次接入（配对）
 
@@ -265,10 +310,22 @@ function mustExist(p) {
   if (!fs.existsSync(p)) throw new Error(`缺少文件：${p}（先 npm run bundle）`);
 }
 
+function archiveTar(dir) {
+  const archive = `${dir}.tar.gz`;
+  const staging = `${archive}.build-${process.pid}`;
+  try {
+    execFileSync("tar", [...(process.platform === "darwin" ? ["--no-xattrs"] : []), "-czf", staging, "-C", OUT, path.basename(dir)], {
+      stdio: "inherit", env: { ...process.env, COPYFILE_DISABLE: "1" },
+    });
+    fs.renameSync(staging, archive);
+  } finally { fs.rmSync(staging, { force: true }); }
+}
+
 for (const f of ["gateway.mjs", "client.mjs", "local-agent.mjs", "login.mjs"]) mustExist(path.join(BUNDLE, f));
-mustExist(path.join(serverRuntime, "node"));
-if (!serverOnly) {
-  for (const r of ["linux-x64/node", "linux-arm64/node", "win-x64/node.exe"]) mustExist(path.join(RUNTIME, r));
+// Verify every requested target before deleting or replacing any previous package.
+const preparedRuntimes = new Map();
+for (const target of serverOnly ? [serverTarget] : [serverTarget, "linux-arm64", "win-x64"]) {
+  preparedRuntimes.set(target, verifyPreparedRuntime(target));
 }
 
 // ---- 服务端（Linux x64）----
@@ -278,9 +335,7 @@ const server = assemble("ywmatrix-server-linux-x64", [
   (d) => {
     cp(path.join(serverRuntime, "node"), path.join(d, "runtime", "node"));
     fs.chmodSync(path.join(d, "runtime", "node"), 0o755);
-    for (const f of ["LICENSE", "SOURCE.json"]) {
-      if (fs.existsSync(path.join(serverRuntime, f))) cp(path.join(serverRuntime, f), path.join(d, "runtime", f));
-    }
+    for (const f of ["LICENSE", "SOURCE.json"]) cp(path.join(serverRuntime, f), path.join(d, "runtime", f));
   },
   (d) => write(path.join(d, "ywmatrix-gateway.service"), GATEWAY_SERVICE),
   (d) => write(path.join(d, "INSTALL.md"), SERVER_INSTALL),
@@ -294,34 +349,44 @@ const server = assemble("ywmatrix-server-linux-x64", [
 ]);
 
 if (serverOnly) {
-  execFileSync("tar", [...(process.platform === "darwin" ? ["--no-xattrs"] : []), "-czf", `${server}.tar.gz`, "-C", OUT, path.basename(server)], {
-    stdio: "inherit", env: { ...process.env, COPYFILE_DISABLE: "1" },
-  });
+  archiveTar(server);
   console.log("Built server offline package:", `${server}.tar.gz`);
   process.exit(0);
 }
 
 // ---- 客户端（Linux x64 / arm64，Windows x64）----
-function clientFiles(runtimeRel, readme, isWin) {
+function clientFiles(target, readme, isWin) {
+  const runtime = preparedRuntimes.get(target);
   return [
     (d) => cp(path.join(BUNDLE, "client.mjs"), path.join(d, "client.mjs")),
     (d) => cp(path.join(BUNDLE, "local-agent.mjs"), path.join(d, "local-agent.mjs")),
     (d) => { fs.mkdirSync(path.join(d, "static"), { recursive: true }); cp(path.join(STATIC, "client.html"), path.join(d, "static", "client.html")); },
-    (d) => cp(path.join(RUNTIME, runtimeRel), path.join(d, "runtime", isWin ? "node.exe" : "node")),
+    (d) => {
+      cp(runtime.binary, path.join(d, "runtime", isWin ? "node.exe" : "node"));
+      if (!isWin) fs.chmodSync(path.join(d, "runtime", "node"), 0o755);
+      for (const file of ["SOURCE.json", "LICENSE"]) cp(path.join(runtime.dir, file), path.join(d, "runtime", file));
+    },
     (d) => write(path.join(d, isWin ? "start.bat" : "start.sh"), isWin ? CLIENT_START_BAT : CLIENT_START_SH, isWin ? undefined : 0o755),
     (d) => write(path.join(d, "README.md"), readme),
     ...(isWin ? [] : [(d) => write(path.join(d, "ywmatrix-client.service"), CLIENT_SERVICE)]),
   ];
 }
-const clientLinuxX64 = assemble("ywmatrix-client-linux-x64", clientFiles("linux-x64/node", clientReadmeLinux("x86_64"), false));
-const clientLinuxArm64 = assemble("ywmatrix-client-linux-arm64", clientFiles("linux-arm64/node", clientReadmeLinux("arm64（麒麟/统信、飞腾/鲲鹏）"), false));
-const clientWinX64 = assemble("ywmatrix-client-win-x64", clientFiles("win-x64/node.exe", CLIENT_README_WIN, true));
+const clientLinuxX64 = assemble("ywmatrix-client-linux-x64", clientFiles(serverTarget, clientReadmeLinux("x86_64", preparedRuntimes.get(serverTarget).version), false));
+const clientLinuxArm64 = assemble("ywmatrix-client-linux-arm64", clientFiles("linux-arm64", clientReadmeLinux("arm64（麒麟/统信、飞腾/鲲鹏）", preparedRuntimes.get("linux-arm64").version), false));
+const clientWinX64 = assemble("ywmatrix-client-win-x64", clientFiles("win-x64", CLIENT_README_WIN, true));
 
 // ---- 归档 ----
 for (const dir of [server, clientLinuxX64, clientLinuxArm64]) {
-  execFileSync("tar", ["-czf", `${dir}.tar.gz`, "-C", OUT, path.basename(dir)], { stdio: "inherit" });
+  archiveTar(dir);
 }
-execFileSync("zip", ["-qr", `${clientWinX64}.zip`, path.basename(clientWinX64)], { cwd: OUT, stdio: "inherit" });
+// zip updates an existing archive in place, retaining deleted entries. Build a
+// fresh archive so old runtimes/files cannot survive a security rebuild.
+const windowsArchive = `${clientWinX64}.zip`;
+const windowsStaging = `${clientWinX64}.build-${process.pid}.zip`;
+try {
+  execFileSync("zip", ["-qr", windowsStaging, path.basename(clientWinX64)], { cwd: OUT, stdio: "inherit" });
+  fs.renameSync(windowsStaging, windowsArchive);
+} finally { fs.rmSync(windowsStaging, { force: true }); }
 
 for (const f of fs.readdirSync(OUT).filter((f) => f.endsWith(".tar.gz") || f.endsWith(".zip"))) {
   const st = fs.statSync(path.join(OUT, f));
